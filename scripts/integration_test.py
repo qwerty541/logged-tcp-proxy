@@ -52,12 +52,14 @@ IO_TIMEOUT = 5.0      # seconds for any single client socket operation
 def fail(message, output=None):
     """Print the failure and exit non-zero.
 
-    Pass the proxy's captured output as `output` whenever it is available: it is
-    dumped before the message (so the `FAIL:` line stays last and easy to spot),
-    which is usually the only diagnostic material for a failure that reproduces
-    on a CI runner and not locally."""
+    Pass the captured output as `output` whenever it is available (the proxy's,
+    or each terminal's for a peer recipe): it is usually the only diagnostic
+    material for a failure that reproduces on a CI runner and not locally. It
+    is dumped before the message, which keeps the `FAIL:` line last and easy to
+    spot, under a header repeating the message: the dump follows the previous
+    case's OK line and must not be mistaken for that case's output."""
     if output is not None:
-        print("---- proxy output ----\n" + output + "----------------------")
+        print("---- captured output for %s ----\n%s----------------------" % (message, output))
     print("FAIL: " + message)
     sys.exit(1)
 
@@ -244,8 +246,9 @@ def recv_exact(sock, count):
     return b"".join(chunks)
 
 
-def start_proxy(binary, remote_port, level="debug", extra_args=()):
-    """Spawn the proxy on a free port pointing at `remote_port`. Returns (proc, port)."""
+def start_proxy(binary, remote_port, level="debug", extra_args=(), env=None):
+    """Spawn the proxy on a free port pointing at `remote_port`. Returns (proc, port).
+    `env`, when given, replaces the environment the proxy inherits."""
     proxy_port = free_port()
     proxy = subprocess.Popen(
         [
@@ -259,6 +262,7 @@ def start_proxy(binary, remote_port, level="debug", extra_args=()):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=env,
     )
     return proxy, proxy_port
 
@@ -431,7 +435,7 @@ def test_direction_markers_and_no_double_logging(binary):
         fail("[markers] the `>` reply line does not carry the same `[#%s]` tag" % conn_id, output)
 
     # De-duplication: neither payload may appear more than once anywhere in the
-    # output, which is what the server stream's RecordKindFilter guarantees.
+    # output, which is what the server stream's EventKindFilter guarantees.
     for label, payload_hex in (("request", request_hex), ("reply", reply_hex)):
         occurrences = output.count(payload_hex)
         if occurrences != 1:
@@ -645,14 +649,25 @@ def test_level_filters_payload(binary):
     """`--level` controls whether the payload is printed at all.
 
     The payload is logged at `debug`, so it must appear at `--level debug` (the
-    default) and be suppressed at `--level info` — while the `INFO` lifecycle lines
-    still show, proving the relay really ran and the absence is not vacuous."""
+    default) and `--level trace`, and be suppressed at `--level info` — while the
+    `INFO` lifecycle lines still show, proving the relay really ran and the absence
+    is not vacuous.
+
+    Below `debug` the proxy does not even format the payload, which would be most of
+    its work, so it must judge by the level that logging really enables rather than
+    by `--level`: a `RUST_LOG` directive for logged-stream's module still prints the
+    payload at `--level info`."""
     payload = bytes([0xDE, 0xAD, 0xBE, 0xEF])
     payload_hex = ":".join("%02x" % b for b in payload)
 
-    def relay_at(level):
+    def relay_at(level, rust_log=None):
+        # `RUST_LOG` is set only where a run asks for it: one exported by whoever runs
+        # this script (say `logged_stream=debug`) would change what a level prints.
+        env = {name: value for name, value in os.environ.items() if name != "RUST_LOG"}
+        if rust_log is not None:
+            env["RUST_LOG"] = rust_log
         echo_server, echo_port = start_echo_server()
-        proxy, proxy_port = start_proxy(binary, echo_port, level=level)
+        proxy, proxy_port = start_proxy(binary, echo_port, level=level, env=env)
         drain, log_lines = start_output_drain(proxy)
         try:
             if not wait_for_listener(proxy_port):
@@ -692,7 +707,17 @@ def test_level_filters_payload(binary):
     if not re.search(info_summary, info_output):
         fail("[level] the close summary must remain visible at --level info", info_output)
 
-    print("OK [level] payload shown at debug, hidden at info (lifecycle lines kept)")
+    trace_output, _ = relay_at("trace")
+    if payload_hex not in trace_output:
+        fail("[level] the payload must be printed at --level trace", trace_output)
+
+    directive_output, _ = relay_at("info", rust_log="logged_stream=debug")
+    if payload_hex not in directive_output:
+        fail("[level] RUST_LOG=logged_stream=debug must print the payload at --level info",
+             directive_output)
+
+    print("OK [level] payload shown at debug and trace, hidden at info (lifecycle lines "
+          "kept), shown at info with RUST_LOG=logged_stream=debug")
 
 
 def test_unreachable_remote(binary):
@@ -1138,13 +1163,24 @@ def load_peer():
 
 
 def missing_in_order(text, needles):
-    """The first of `needles` that does not occur in `text` after the previous
-    one, or None when they all occur in order."""
+    """None when `needles` all occur in `text` in this order. Otherwise what is
+    missing, worded to follow "did not print": the first needle that does not
+    occur after the previous one, plus "(only before it)" when it occurs between
+    the needle before that and the previous one, as when two lines come out
+    swapped. (Anywhere earlier is not enough: a needle can recur, or be part of
+    an earlier needle's line, without anything being out of order.)"""
     position = 0
+    previous = None  # (needle, where its search began, where it was found)
     for needle in needles:
         found = text.find(needle, position)
         if found < 0:
-            return needle
+            if previous is None:
+                return repr(needle)
+            previous_needle, previous_start, previous_found = previous
+            swapped = 0 <= text.find(needle, previous_start) < previous_found
+            return "%r after %r%s" % (needle, previous_needle,
+                                      " (only before it)" if swapped else "")
+        previous = (needle, position, found)
         position = found + len(needle)
     return None
 
@@ -1237,7 +1273,7 @@ def run_peer_recipe(binary, peer, recipe):
     for role in ("client", "proxy", "server"):
         missing = missing_in_order(output(role), recipe["expect"][role])
         if missing is not None:
-            fail("[%s] the %s did not print %r (in order)" % (case, role, missing), all_output())
+            fail("[%s] the %s did not print %s" % (case, role, missing), all_output())
         for unwanted in recipe.get("absent", {}).get(role, []):
             if unwanted in output(role):
                 fail("[%s] the %s printed %r" % (case, role, unwanted), all_output())
@@ -1259,12 +1295,59 @@ def run_peer_recipe(binary, peer, recipe):
     print("OK [%s] %s" % (case, recipe["about"]))
 
 
+def check_fin_logged_before_shutdown(peer):
+    """Conn.shut() prints its "- FIN sent" line before it shuts the socket down,
+    as Conn.send() prints a payload before sending it. The other side can answer
+    a FIN at once, and the reader thread prints that answer (its "= EOF"), so a
+    line logged after the shutdown could come out below the answer, against the
+    order the recipes expect. A real run catches that only rarely (it once failed
+    the pipe recipe on a Windows runner), so the order of the two calls is
+    checked directly, on a socket pair."""
+    calls = []
+
+    class RecordingSocket:
+        """A real socket, except that shutdown() is recorded."""
+
+        def __init__(self, sock):
+            self.sock = sock
+
+        def shutdown(self, how):
+            calls.append("shutdown")
+            self.sock.shutdown(how)
+
+        def __getattr__(self, name):  # everything else: fileno() for select(), recv()
+            return getattr(self.sock, name)
+
+    class RecordingLog:
+        """Records the lines a peer.Log would print."""
+
+        def event(self, tag, kind, text):
+            calls.append(kind + " " + text)
+
+        def data(self, tag, arrow, data):
+            calls.append(arrow)
+
+    ours, theirs = socket.socketpair()
+    conn = peer.Conn(RecordingSocket(ours), RecordingLog(), "c:0", "client")
+    try:
+        conn.shut()
+    finally:
+        conn.stop.set()  # as finish() does: the reader polls, so it stops promptly
+        conn.reader.join()
+        ours.close()
+        theirs.close()
+    if len(calls) != 2 or not calls[0].startswith("- FIN sent") or calls[1] != "shutdown":
+        fail("[peer] Conn.shut() must log '- FIN sent' before it shuts the socket down, "
+             "not after; got %r" % calls)
+
+
 def test_peer_recipes(binary):
     """The manual-testing peers (scripts/peer.py) keep working against the real
     binary: their byte renderings match RENDERINGS (which the relay + logging
     cases check against the binary) for all 256 byte values, a loop must still
-    be paced, every recipe still parses and prints, and every recipe marked `ci`
-    runs for real (see run_peer_recipe)."""
+    be paced, "- FIN sent" is printed before the FIN goes out (see
+    check_fin_logged_before_shutdown), every recipe still parses and prints, and
+    every recipe marked `ci` runs for real (see run_peer_recipe)."""
     peer = load_peer()
     if set(peer.FORMATS) != set(RENDERINGS):
         fail("[peer] peer.py's -f values %s differ from the proxy's %s"
@@ -1294,6 +1377,8 @@ def test_peer_recipes(binary):
     if not peer.paces([("read", None)]):
         fail("[peer] a read step must count as pacing a loop")
 
+    check_fin_logged_before_shutdown(peer)
+
     try:
         peer.check_recipes()
     except ValueError as error:
@@ -1314,6 +1399,10 @@ def test_peer_recipes(binary):
 
 
 def main():
+    # Write each line out at once even when stdout is a pipe, as in CI. Block-
+    # buffered, every result would appear only at exit, all with one timestamp
+    # and after cargo's own output, and a job killed first would lose them all.
+    sys.stdout.reconfigure(line_buffering=True)
     binary = binary_path()
     print("testing binary: " + binary)
     # One case per `--formatting` value: printing the payload in the requested
