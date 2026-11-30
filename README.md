@@ -157,7 +157,13 @@ to read the output.
 > resolve — the proxy logs a `Failed to connect to destination ...` line (tagged with
 > that connection's `[#N]` id), closes that client, and keeps serving other
 > connections — no payload is printed, and the client's close summary reads
-> `(connect to destination failed)`.
+> `(connect to destination failed)`. It must not point at the proxy itself: the
+> proxy refuses to start when `--remote-addr` is its own listening address (the same
+> `IP:port` as `--bind-listener-addr`), since every connection would loop straight
+> back into it. A hostname is not checked, nor is a proxy listening on `0.0.0.0` or
+> `::`, where it depends on the system: on Linux, `-b 0.0.0.0:502 -r 127.0.0.1:502`
+> loops back into the proxy as well, while on macOS a server listening on
+> `127.0.0.1:502` itself receives those connections.
 
 ## Options
 
