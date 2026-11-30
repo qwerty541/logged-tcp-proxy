@@ -68,6 +68,25 @@ pub(super) fn captured_lines() -> Vec<String> {
         .clone()
 }
 
+/// `lines` (a [`captured_lines`] snapshot) as a failure message shows them: their
+/// count, then one numbered line each. The capture holds every test's lines, often
+/// hundreds, which as a single `{:?}` line are unreadable in a CI log. All of them
+/// are kept, not just this test's: a cause can lie outside them, as when a proxy
+/// dialed its own listener and only the whole capture showed the chain of
+/// connections it accepted from itself.
+pub(super) fn dump(lines: &[String]) -> String {
+    let numbered: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| format!("{index:5}  {line}"))
+        .collect();
+    format!(
+        "all {} captured lines:\n{}",
+        lines.len(),
+        numbered.join("\n")
+    )
+}
+
 /// Wait, bounded by [`IO_TIMEOUT`], for a captured line starting with `prefix`, and
 /// return it.
 ///
@@ -99,8 +118,9 @@ pub(super) async fn wait_for_line(prefix: &str) -> String {
     // test cannot poison the capture for the tests running beside it.
     found.unwrap_or_else(|_| {
         panic!(
-            "no captured line starts with {prefix:?}; captured: {:?}",
-            captured_lines()
+            "no captured line starts with {prefix:?} within {}s; {}",
+            IO_TIMEOUT.as_secs(),
+            dump(&captured_lines())
         )
     })
 }

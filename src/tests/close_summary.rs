@@ -17,11 +17,13 @@ use super::helpers::LOOPBACK;
 use super::helpers::TEST_MAX_CONNECTIONS;
 use super::helpers::assert_round_trip;
 use super::helpers::connect;
+use super::helpers::dead_remote;
 use super::helpers::spawn_echo_server;
 use super::helpers::spawn_proxy;
 use super::helpers::spawn_proxy_configured;
 use super::helpers::spawn_proxy_with_timeout;
 use super::log_capture::captured_lines;
+use super::log_capture::dump;
 use super::log_capture::install_capturing_logger;
 use super::log_capture::wait_for_line;
 use crate::conn::stats::ByteCount;
@@ -512,7 +514,8 @@ async fn idle_timeout_is_summarized_after_the_idle_close_line() {
     let summary_at = lines.iter().position(|line| *line == summary);
     assert!(
         matches!((idle_at, summary_at), (Some(idle), Some(summary)) if idle < summary),
-        "the summary must follow the idle-close line; captured: {lines:?}"
+        "the summary must follow the idle-close line; {}",
+        dump(&lines)
     );
 }
 
@@ -557,14 +560,8 @@ async fn idle_timeout_after_a_half_close_names_the_side_that_finished() {
 async fn connect_failure_is_summarized() {
     install_capturing_logger();
 
-    // Reserve a port, then release it so nothing is listening there.
-    let dead = TcpListener::bind(LOOPBACK)
-        .await
-        .expect("failed to bind to reserve a dead port");
-    let dead_remote_addr = dead.local_addr().expect("dead local_addr");
-    drop(dead);
-
-    let proxy_addr = spawn_proxy(dead_remote_addr).await;
+    let dead = dead_remote().await;
+    let proxy_addr = spawn_proxy(dead.addr).await;
     let client = connect(proxy_addr).await;
     let client_addr = client.local_addr().expect("client local_addr");
 
@@ -647,7 +644,7 @@ fn connection_open_at_runtime_shutdown_is_summarized_as_interrupted() {
     let summary = lines
         .iter()
         .find(|line| line.starts_with(&prefix))
-        .unwrap_or_else(|| panic!("no {prefix:?} line; captured: {lines:?}"));
+        .unwrap_or_else(|| panic!("no {prefix:?} line; {}", dump(&lines)));
     assert_ends_in_duration(summary);
     drop(client);
 }
@@ -684,13 +681,15 @@ fn no_close_summary_disables_the_summary() {
     let lines = captured_lines();
     assert!(
         lines.contains(&format!("[#1] Incoming connection from {client_addr}")),
-        "the accept line must still be logged; captured: {lines:?}"
+        "the accept line must still be logged; {}",
+        dump(&lines)
     );
     let length = payload.len() as u64;
     let summary = summary_prefix(client_addr, "interrupted", length, length);
     assert!(
         !lines.iter().any(|line| line.starts_with(&summary)),
-        "--no-close-summary must suppress the summary; captured: {lines:?}"
+        "--no-close-summary must suppress the summary; {}",
+        dump(&lines)
     );
     drop(client);
 }
