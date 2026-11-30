@@ -135,12 +135,48 @@ def start_echo_server_on(host):
 
 
 def free_port():
-    """Reserve an ephemeral port, then release it for the proxy to bind."""
+    """Reserve an ephemeral port, then release it for the proxy to bind as its own
+    --bind-listener-addr. Another process could take the port in between, a risk
+    accepted here. Never use it for a destination that must stay down: that is what
+    dead_port() is for."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind((HOST, 0))
     port = s.getsockname()[1]
     s.close()
     return port
+
+
+@contextlib.contextmanager
+def dead_port():
+    """A 127.0.0.1 port nothing listens on, held while the block runs: the stand-in
+    for a destination that is down.
+
+    Not free_port(): a released port can be handed to the next bind, and the proxy's
+    own would then refuse to start (its --remote-addr being its own address), while
+    another program's would accept the connection. Not a socket that is only bound
+    either: macOS silently drops a connection attempt to a port bound without
+    listen(), so the proxy's connect would hang instead of being refused. So the
+    port is the local end of a connection parked here, to a listener of its own that
+    never accepts it: a connection attempt finds no listener there and is refused
+    (by Windows only after about 2 s of retries, as for any closed port), and no
+    other bind or connect is handed the port while it is held. On the way out the
+    parked socket closes with a reset, which frees the port at once instead of
+    leaving it in TIME_WAIT."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    parked = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind((HOST, 0))
+        listener.listen(1)
+        parked.bind((HOST, 0))  # explicitly, and without SO_REUSEADDR
+        # l_onoff=1, l_linger=0: close() sends a reset. Windows' struct linger is two
+        # u_shorts, everywhere else two ints (as in peer.py).
+        parked.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                          struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
+        parked.connect(listener.getsockname())
+        yield parked.getsockname()[1]
+    finally:
+        parked.close()
+        listener.close()
 
 
 def wait_for_listener(port):
@@ -723,44 +759,46 @@ def test_level_filters_payload(binary):
 def test_unreachable_remote(binary):
     """With the remote down, the proxy must not panic: it logs the failure, closes
     the accepted client cleanly, and keeps serving."""
-    remote_port = free_port()  # nothing is listening here
-    proxy_port = free_port()
-    proxy = subprocess.Popen(
-        [
-            binary,
-            "--bind-listener-addr", "%s:%d" % (HOST, proxy_port),
-            "--remote-addr", "%s:%d" % (HOST, remote_port),
-            "--level", "debug",
-        ],
-        cwd=ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    drain, log_lines = start_output_drain(proxy)
-    client_port = None
-    try:
-        if not wait_for_listener(proxy_port):
-            fail("[unreachable-remote] proxy did not start listening")
+    # The proxy is stopped (in the inner finally) before the dead port is released.
+    with dead_port() as remote_port:
+        proxy_port = free_port()
+        proxy = subprocess.Popen(
+            [
+                binary,
+                "--bind-listener-addr", "%s:%d" % (HOST, proxy_port),
+                "--remote-addr", "%s:%d" % (HOST, remote_port),
+                "--level", "debug",
+            ],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        drain, log_lines = start_output_drain(proxy)
+        client_port = None
+        try:
+            if not wait_for_listener(proxy_port):
+                fail("[unreachable-remote] proxy did not start listening")
 
-        with socket.create_connection((HOST, proxy_port), timeout=IO_TIMEOUT) as client:
-            client.settimeout(IO_TIMEOUT)
-            client_port = client.getsockname()[1]
-            try:
-                leftover = client.recv(16)  # expect a clean close (b"")
-            except ConnectionResetError:
-                leftover = b""
-            if leftover != b"":
-                fail("[unreachable-remote] proxy did not close the client, got %r" % leftover)
+            with socket.create_connection((HOST, proxy_port), timeout=IO_TIMEOUT) as client:
+                client.settimeout(IO_TIMEOUT)
+                client_port = client.getsockname()[1]
+                try:
+                    leftover = client.recv(16)  # expect a clean close (b"")
+                except ConnectionResetError:
+                    leftover = b""
+                if leftover != b"":
+                    fail("[unreachable-remote] proxy did not close the client, got %r"
+                         % leftover)
 
-        time.sleep(0.2)
-        if proxy.poll() is not None:
-            fail("[unreachable-remote] proxy exited after a failed remote connect (rc=%s)"
-                 % proxy.returncode)
-        wait_for_output(log_lines, summary_pattern(client_port, "connect to destination failed",
-                                                   0, 0))
-    finally:
-        output = drain_proxy_output(proxy, drain, log_lines)
+            time.sleep(0.2)
+            if proxy.poll() is not None:
+                fail("[unreachable-remote] proxy exited after a failed remote connect (rc=%s)"
+                     % proxy.returncode)
+            wait_for_output(log_lines, summary_pattern(client_port,
+                                                       "connect to destination failed", 0, 0))
+        finally:
+            output = drain_proxy_output(proxy, drain, log_lines)
 
     if "panic" in output.lower():
         fail("[unreachable-remote] proxy panicked instead of handling the error gracefully",
@@ -775,7 +813,7 @@ def test_bind_failure(binary):
     occupied.bind((HOST, 0))
     occupied.listen(1)
     in_use_port = occupied.getsockname()[1]
-    remote_port = free_port()
+    remote_port = free_port()  # never dialed: the bind fails first
     try:
         completed = subprocess.run(
             [
@@ -798,6 +836,36 @@ def test_bind_failure(binary):
     if "panic" in completed.stdout.lower():
         fail("[bind-failure] proxy panicked instead of exiting cleanly", completed.stdout)
     print("OK [bind-failure] exited non-zero (rc=%d) with a clean error" % completed.returncode)
+
+
+def test_self_target(binary):
+    """A remote that is the proxy's own listening address would loop every
+    connection back into the proxy until --max-connections were in use, so the
+    proxy must refuse to start, as a usage error (exit status 2), before it serves
+    anything. Which addresses count is pinned in-crate (tests::cli_args); this case
+    pins that the binary acts on it."""
+    port = free_port()  # the proxy must exit before binding it
+    try:
+        completed = subprocess.run(
+            [
+                binary,
+                "--bind-listener-addr", "%s:%d" % (HOST, port),
+                "--remote-addr", "%s:%d" % (HOST, port),
+            ],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        fail("[self-target] the proxy started instead of refusing -r equal to -b")
+    if completed.returncode != 2 or "points at the proxy itself" not in completed.stdout:
+        fail("[self-target] -r equal to -b must be refused as a usage error (exit 2), "
+             "got rc=%d" % completed.returncode, completed.stdout)
+    if "panic" in completed.stdout.lower():
+        fail("[self-target] proxy panicked instead of refusing cleanly", completed.stdout)
+    print("OK [self-target] -r equal to -b refused as a usage error (rc=2) before serving")
 
 
 def test_ctrl_c(binary):
@@ -1424,6 +1492,7 @@ def main():
     test_unreachable_remote(binary)
     test_unresolvable_remote(binary)
     test_bind_failure(binary)
+    test_self_target(binary)
     test_threads(binary)
     test_peer_recipes(binary)
     test_ctrl_c(binary)
