@@ -4,11 +4,30 @@ mod conn;
 mod tests;
 
 use args::Arguments;
+use args::remote_is_own_listener;
+use clap::CommandFactory;
 use clap::Parser;
+use clap::error::ErrorKind;
 use conn::initialize_tcp_listener;
 
 fn main() {
     let arguments = Arguments::parse();
+
+    // A remote that is the proxy's own listener would loop every connection back into
+    // the proxy: report it as the usage error it is, like any invalid argument (exit
+    // status 2), before anything is bound.
+    if remote_is_own_listener(arguments.bind_listener_addr, &arguments.remote_addr) {
+        Arguments::command()
+            .error(
+                ErrorKind::ArgumentConflict,
+                format!(
+                    "--remote-addr {} points at the proxy itself (it listens on {}), so \
+                     every connection would loop back into the proxy",
+                    arguments.remote_addr, arguments.bind_listener_addr
+                ),
+            )
+            .exit();
+    }
 
     env_logger::builder()
         .parse_default_env()

@@ -5,7 +5,10 @@
 //! brings its own pure-Tokio echo server, so there are no external dependencies
 //! (python, netcat, ...) and no network access beyond `127.0.0.1`. All listeners
 //! bind to ephemeral ports (`127.0.0.1:0`) and all I/O is bounded by a timeout,
-//! so the tests are deterministic and never collide across parallel jobs.
+//! so the tests are deterministic and never collide across parallel jobs. A
+//! destination that must be down is a port held for the whole test
+//! (`helpers::dead_remote`), never one bound and released: the OS can hand a
+//! released port straight to the next bind.
 //!
 //! The suite is split across submodules by the behavior they cover; `helpers`
 //! and `log_capture` hold the scaffolding they share. The whole tree is compiled

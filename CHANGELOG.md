@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- The proxy now refuses to start when `--remote-addr` is its own listening address, the same `IP:port` as `--bind-listener-addr`. Such a proxy used to send every connection straight back into itself, over and over, until `--max-connections` connections were open, and then stop accepting new ones. It now exits at once with a usage error (status `2`) that names both addresses. The same port on another host, such as `-b 0.0.0.0:502 -r 10.0.0.7:502`, is not affected. A hostname is not checked, since it is resolved only when a connection is opened, and neither is a proxy listening on `0.0.0.0` or `::`: whether a loopback address on its port leads back to it depends on the system.
+
 ### Changed
 
 - The proxy relays data about twice as fast while it prints the payload (the default `--level debug`). The bytes exchanged with the server were formatted for logging and then thrown away, because the same bytes are already shown on the client's side; logged-stream 0.9.0 no longer formats data that is not going to be logged. In a local test, 32 MiB went through at about 8 MB/s instead of 4.3 MB/s.
@@ -15,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `scripts/peer.py` now prints `- FIN sent` before telling the other side it has finished sending, not after, so the other side's answer can no longer appear above that line. The wrong order could make the black-box test (`scripts/integration_test.py`) fail; it happened once, on a Windows runner. When its output is piped, as in CI, that test now also prints each result as soon as it is known instead of all at the end, and when two expected lines come out swapped, its failure message says so. Both scripts are repository tooling, not part of the published crate.
+- The test suite could fail at random; it happened twice in CI, on Linux and on Windows. Tests that need a destination with nothing listening picked a free port and released it, and the operating system could hand that port straight to the proxy's own listener, which then connected to itself until its connection limit was reached. Those tests now keep the port reserved while they run and free it the moment they end, and a failing test now lists the captured log line by line, numbered, instead of as one long line. This affects the tests only, not the proxy.
 
 ### Dependencies
 

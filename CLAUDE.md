@@ -29,7 +29,9 @@ server so you can watch the raw bytes of the conversation.
 
 All source lives in `src/`:
 
-- [`src/main.rs`](src/main.rs) — entry point. Parses CLI arguments, configures
+- [`src/main.rs`](src/main.rs) — entry point. Parses CLI arguments and refuses a
+  `--remote-addr` that is the proxy's own listening address (a clap usage error, exit
+  `2`, before anything is bound; see `args::remote_is_own_listener`), configures
   `env_logger` (level, timestamp precision, no target/module path), then builds a
   multi-threaded Tokio runtime by hand (`tokio::runtime::Builder::new_multi_thread`)
   whose worker-thread count comes from `--threads` (default 4, instead of a
@@ -68,6 +70,24 @@ All source lives in `src/`:
   or a `hostname:port` (→ `TargetAddr::Named`, resolved via DNS at connect time),
   validating only the address *shape* at parse time so an obviously malformed value
   is rejected at startup. `--bind-listener-addr` stays a literal `net::SocketAddr`.
+
+  `remote_is_own_listener(bind, remote)` (`pub(crate)`) is the one check that needs
+  both addresses, so it cannot be a value parser: `main` runs it right after parsing.
+  A proxy pointed at itself dials itself for every connection until
+  `--max-connections` are in use, then stops accepting. The check is true only for a
+  literal remote that is the listener's own address: the same IP on the same port, an
+  IPv4-mapped IPv6 address counting as the IPv4 one, and for IPv6 the same scope id.
+  That is certain on every OS — the proxy sets no `SO_REUSEPORT`, so once its bind
+  succeeds no other server listens there — and nothing less certain is flagged, so a
+  working setup is never refused. In particular nothing behind a wildcard listener
+  (`0.0.0.0`/`::`) is: a loopback remote on its port does reach the proxy on Linux,
+  where no other server can share that port, but on macOS a server bound to the
+  loopback address itself can share it and takes those connections. Hostnames
+  (resolved per connection), a remote of `0.0.0.0`/`::` and `-b IP:0` pass as well,
+  as does the same port on another host (`-b 0.0.0.0:502 -r 10.0.0.7:502`, the usual
+  MODBUS gateway). The case table is
+  `remote_pointing_at_the_proxy_itself_is_detected` in
+  [`src/tests/cli_args.rs`](src/tests/cli_args.rs).
 
   The `connection_ids` field is a positively-named `bool` behind the opt-out
   `-n` / `--no-connection-ids` flag (`ArgAction::SetFalse`, default `true`): it
@@ -236,10 +256,11 @@ All source lives in `src/`:
   `real_protocols`, `idle_timeout`, `accept_loop`, `hostname`, `cli_args`,
   `conn_ids`, `close_summary` and `formatting` —
   alongside two scaffolding-only modules, `helpers` (the shared constants, echo
-  servers, proxy spawners and client assertions) and `log_capture` (the capturing
-  `log` sink used to assert on what the proxy logged). Because `mod tests;` in
-  `main.rs` is already gated, the submodules need no `#[cfg(test)]` of their own.
-  See [Testing](#testing).
+  servers, proxy spawners, the `dead_remote` stand-in for a destination that is down,
+  and client assertions) and `log_capture` (the capturing `log` sink used to assert
+  on what the proxy logged, and `dump`, which lists it numbered, one line each, in a
+  failure message). Because `mod tests;` in `main.rs` is already gated, the
+  submodules need no `#[cfg(test)]` of their own. See [Testing](#testing).
 - [`scripts/integration_test.py`](scripts/integration_test.py) — a black-box
   integration test that drives the **compiled binary** end to end (lives outside
   `src/` and is not part of the published crate). See [Testing](#testing).
@@ -373,6 +394,10 @@ and the other lifecycle lines above at `info` (the connect failure at `error`).
 
 Runtime failures are handled gracefully rather than by panicking:
 
+- **Remote that is the proxy itself** (`-r` is `-b`'s own address) — refused before
+  anything is bound: `main` reports a clap usage error naming both addresses and
+  exits with status `2`. See `remote_is_own_listener` in the `src/args.rs` notes
+  above.
 - **Bind failure** (e.g. the listen address is in use) — logged, and
   `initialize_tcp_listener` returns `Err`; `main` then exits with status `1`.
 - **Destination connect or DNS-resolution failure** — logged (tagged with the
@@ -441,7 +466,8 @@ to its users):
 `IP:port` (a listener binds a concrete local interface, not a name). `--remote-addr`
 accepts either a literal `IP:port` or a `hostname:port`; a hostname is resolved via
 DNS lazily, each time a connection is opened (see the `TargetAddr` enum in
-[`src/args.rs`](src/args.rs)).
+[`src/args.rs`](src/args.rs)). A literal `--remote-addr` that is the proxy's own
+listening address is refused at startup (exit `2`; see `remote_is_own_listener`).
 
 ## Build / test / lint
 
@@ -559,6 +585,21 @@ They are fully self-contained and portable:
   letting the OS assign ephemeral ports — so parallel test/CI jobs never collide
   and there are no hardcoded ports. Always use the literal `127.0.0.1` (not
   `localhost`, which can resolve to IPv6 on Windows).
+- A destination that must be down comes from `helpers::dead_remote()`, kept for the
+  whole test (`let dead = dead_remote().await;`, then `dead.addr`). Never bind a port,
+  read it and release it: the OS can hand a released port straight to the next bind,
+  and when that was the proxy's own listener it dialed itself until all 512 connection
+  slots were taken (it failed CI on Linux and Windows). Nor hold the port with a socket
+  that is only bound: macOS silently drops a connection attempt to a port that is bound
+  but not listening (XNU matches it as a closed socket and drops, with no reset), so
+  the connect would hang instead of being refused. `dead_remote` parks a loopback
+  connection from an explicitly bound socket (no `SO_REUSEADDR`) to a listener of its
+  own: the port refuses connections on every OS, no other bind or connect is handed it,
+  and the parked socket closes with a reset (`set_zero_linger`), so nothing is left in
+  TIME_WAIT. `errors::dead_remote_refuses_connections` pins that a connect is refused,
+  and promptly. Don't assert that binding the port fails: on macOS an explicit
+  `SO_REUSEADDR` bind (tokio's listeners set it) may share a port held by a connected
+  socket. Ephemeral binds, the only kind the tests make, never get it.
 - All network I/O is wrapped in `tokio::time::timeout`, so tests fail fast
   instead of hanging and avoid `sleep`-based flakiness. Per-connection cleanup is
   automatic, so tests do not need to stop the proxy explicitly; the accept loop is
@@ -619,13 +660,18 @@ covers several cases:
 - **real MODBUS** — a real MODBUS TCP read-holding-registers exchange (frames
   hand-built with `struct`) is relayed, and the proxy is checked to have logged
   the request frame in hex.
-- **unreachable remote** — with the remote down, the proxy logs the failure
-  (tagged with the connection's id) and a `(connect to destination failed)` close
-  summary, closes the client cleanly, keeps serving, and does not print a panic.
+- **unreachable remote** — with the remote down (a port held by `dead_port()`, the
+  script's counterpart of `helpers::dead_remote`; `free_port()` is never used for a
+  destination the proxy dials), the proxy logs the failure (tagged with the
+  connection's id) and a `(connect to destination failed)` close summary, closes the
+  client cleanly, keeps serving, and does not print a panic.
 - **unresolvable remote** — a hostname that never resolves (`.invalid`) is
   handled like an unreachable address: the tagged failure and the close summary are
   logged, the client closed, the proxy keeps serving.
 - **bind failure** — binding an in-use address exits non-zero without panicking.
+- **self target** — `-r` equal to `-b` is refused as a clap usage error (exit `2`,
+  `points at the proxy itself`) before the proxy serves anything. Which addresses
+  count is pinned in-crate (`tests::cli_args`); this case pins that `main` acts on it.
 - **threads** — the proxy serves with a non-default `--threads` count and
   rejects `0`.
 - **manual-testing peers** — the byte renderings of [`scripts/peer.py`](scripts/peer.py)
@@ -742,6 +788,11 @@ Invariants to keep when editing it:
   tests only, so `main()` — reached only by the black-box script — counts as
   uncovered. Reported, never gated (no `--fail-under`).
 - **msrv** — `cargo msrv find` to verify the minimal supported Rust version.
+
+Every matrix (clippy, fmt, build_and_test, integration) sets `fail-fast: false`. With
+GitHub's default, one failing job (a flaky test, say) cancelled the rest of its
+matrix, so a re-run had to repeat all of them; now the others finish, their results
+still count, and "Re-run failed jobs" repeats only the one that failed.
 
 Other workflows are housekeeping: `labeler.yml` (PR labels) and
 `prs-cache-clean.yml` (cache cleanup). Dependency updates are automated by
