@@ -1,5 +1,6 @@
 mod args;
 mod conn;
+mod shutdown;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,18 @@ fn main() {
         .format_timestamp(Some(From::from(arguments.precision)))
         .init();
 
+    // Listen for the shutdown signals (Ctrl-C, SIGTERM, ...) before anything is bound,
+    // so that from the `Listener bound` line on, every one of them stops the proxy
+    // cleanly. Not listening for them is a startup failure, like a listener that cannot
+    // be bound: the proxy could not be stopped cleanly.
+    let shutdown_signal = match shutdown::listen() {
+        Ok(shutdown_signal) => shutdown_signal,
+        Err(error) => {
+            log::error!("Failed to listen for shutdown signals: {error}");
+            std::process::exit(1);
+        }
+    };
+
     // Build the multi-threaded Tokio runtime by hand (instead of via the
     // `#[tokio::main]` macro) so its worker-thread count comes from the `--threads`
     // CLI argument at startup rather than being fixed at compile time. A runtime that
@@ -56,14 +69,16 @@ fn main() {
     // A fatal startup failure (e.g. the listener address is unavailable) is logged
     // inside `initialize_tcp_listener`; exit non-zero so callers/scripts notice.
     if runtime
-        .block_on(initialize_tcp_listener(arguments))
+        .block_on(initialize_tcp_listener(arguments, shutdown_signal))
         .is_err()
     {
         std::process::exit(1);
     }
 
-    // After Ctrl-C, `runtime` is dropped here, at the end of `main`, and it must stay
-    // that way (no `shutdown_background()`, no `process::exit` on this path): its drop
-    // cancels every connection still open, which is what logs each one's
-    // `(interrupted)` close summary, and it waits for that before the process exits.
+    // After the first shutdown signal, `runtime` is dropped here, at the end of `main`,
+    // and it must stay that way (no `shutdown_background()`, no `process::exit` on this
+    // path): its drop cancels every connection still open, which is what logs each
+    // one's `(interrupted)` close summary, and it waits for that before the process
+    // exits. A second shutdown signal meanwhile ends the process from the signal thread
+    // instead (see `shutdown::listen`), without waiting for any of it.
 }

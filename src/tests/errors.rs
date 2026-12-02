@@ -25,13 +25,12 @@ async fn bind_failure_returns_error() {
         .expect("failed to bind occupier");
     let in_use_addr = occupier.local_addr().expect("occupier local_addr");
 
-    // `remote_addr` is irrelevant: the bind fails before any connection is served.
-    let result = initialize_tcp_listener(test_arguments(
-        in_use_addr,
-        in_use_addr,
-        None,
-        TEST_MAX_CONNECTIONS,
-    ))
+    // `remote_addr` and the shutdown signal are irrelevant: the bind fails before any
+    // connection is served or the shutdown is waited for.
+    let result = initialize_tcp_listener(
+        test_arguments(in_use_addr, in_use_addr, None, TEST_MAX_CONNECTIONS),
+        std::future::pending(),
+    )
     .await;
 
     assert!(
