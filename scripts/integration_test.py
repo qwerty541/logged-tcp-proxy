@@ -234,8 +234,10 @@ def wait_for_output(lines, pattern):
     """Poll the lines a drain thread captured (see `start_output_drain`), bounded
     by IO_TIMEOUT, until `pattern` matches the output so far. Returns the match,
     or None on timeout. Used for lines that trail what a client can observe on its
-    own socket, such as a connection's close summary, which a SIGTERM from
-    `drain_proxy_output` would otherwise discard before they are written."""
+    own socket, such as a connection's close summary, which `drain_proxy_output`
+    would otherwise cut short: its SIGTERM interrupts a connection still open (whose
+    summary then reads `interrupted`), and on Windows `terminate()` kills the proxy
+    before it writes anything more."""
     deadline = time.monotonic() + IO_TIMEOUT
     while True:
         found = re.search(pattern, "".join(lines))
@@ -282,9 +284,11 @@ def recv_exact(sock, count):
     return b"".join(chunks)
 
 
-def start_proxy(binary, remote_port, level="debug", extra_args=(), env=None):
+def start_proxy(binary, remote_port, level="debug", extra_args=(), env=None,
+                popen_kwargs=None):
     """Spawn the proxy on a free port pointing at `remote_port`. Returns (proc, port).
-    `env`, when given, replaces the environment the proxy inherits."""
+    `env`, when given, replaces the environment the proxy inherits; `popen_kwargs`
+    are passed on to subprocess.Popen (such as Windows' `creationflags`)."""
     proxy_port = free_port()
     proxy = subprocess.Popen(
         [
@@ -299,6 +303,7 @@ def start_proxy(binary, remote_port, level="debug", extra_args=(), env=None):
         stderr=subprocess.STDOUT,
         text=True,
         env=env,
+        **(popen_kwargs or {}),
     )
     return proxy, proxy_port
 
@@ -493,8 +498,9 @@ def test_connection_id_tags(binary):
     proxy, proxy_port = start_proxy(binary, echo_port)
     # The drain thread owns the proxy's stdout from the start, so the test can
     # poll the output while the proxy is still running (see the summary wait
-    # below) — a fixed post-close sleep would race stop_proxy's SIGTERM, which
-    # discards lines the proxy has not yet written.
+    # below) — a fixed post-close sleep would race the final terminate(), which
+    # interrupts connections still open (on Windows it kills the proxy outright,
+    # discarding lines the proxy has not yet written).
     drain, log_lines = start_output_drain(proxy)
     # Letter-bearing bytes, so the hex renderings can never collide with an
     # RFC 3339 timestamp (see test_direction_markers_and_no_double_logging). The
@@ -868,63 +874,276 @@ def test_self_target(binary):
     print("OK [self-target] -r equal to -b refused as a usage error (rc=2) before serving")
 
 
-def test_ctrl_c(binary):
-    """Ctrl-C (SIGINT) triggers a clean shutdown with a zero exit code, and every
-    connection still open is summarized as interrupted on the way out.
+class CannotSignal(Exception):
+    """This platform or runner cannot send the signal a case needs: the case is
+    skipped, not failed."""
 
-    One client is held open mid-conversation when the signal arrives. Once the
-    process has exited its output is complete, so the check that every accepted
-    connection (the listener-readiness probe included) has exactly one close
-    summary is deterministic."""
-    if platform.system() == "Windows":
-        print("SKIP [ctrl-c] SIGINT delivery is tested only on POSIX")
-        return
 
+def check_clean_shutdown(binary, case, name, send, popen_kwargs=None):
+    """Stop the proxy with `send(proxy)` while one client is held open mid-
+    conversation, and check that it shut down cleanly: exit status 0, the shutdown
+    line naming the signal (`name`), and after it an `(interrupted)` close summary
+    for the held client, with its counts.
+
+    Once the process has exited its output is complete, so the check that every
+    accepted connection (the listener-readiness probe included) has exactly one
+    close summary is deterministic. `send` raises CannotSignal to skip the case."""
     echo_server, echo_port = start_echo_server()
-    proxy, proxy_port = start_proxy(binary, echo_port, level="info")
+    proxy, proxy_port = start_proxy(binary, echo_port, level="info",
+                                    popen_kwargs=popen_kwargs)
     payload = bytes([0xC0, 0xFF, 0xEE, 0x5A])
     output = ""
     held = None
     try:
         if not wait_for_listener(proxy_port):
-            fail("[ctrl-c] proxy did not start listening")
+            fail("[%s] proxy did not start listening" % case)
         held = socket.create_connection((HOST, proxy_port), timeout=IO_TIMEOUT)
         held.settimeout(IO_TIMEOUT)
         held_port = held.getsockname()[1]
         held.sendall(payload)
         if recv_exact(held, len(payload)) != payload:
-            fail("[ctrl-c] echo mismatch on the held connection")
-        proxy.send_signal(signal.SIGINT)
+            fail("[%s] echo mismatch on the held connection" % case)
+        try:
+            send(proxy)
+        except CannotSignal as reason:
+            print("SKIP [%s] %s" % (case, reason))
+            return
         try:
             output = proxy.communicate(timeout=5)[0]
         except subprocess.TimeoutExpired:
             proxy.kill()
-            fail("[ctrl-c] proxy did not exit within 5s of SIGINT")
+            fail("[%s] proxy did not exit within 5s of %s" % (case, name),
+                 proxy.communicate()[0])
     finally:
         if held is not None:
             held.close()
         echo_server.close()
         if proxy.poll() is None:
             proxy.kill()
+            proxy.communicate()
 
     if proxy.returncode != 0:
-        fail("[ctrl-c] expected a clean exit (0) after SIGINT, got rc=%s" % proxy.returncode,
-             output)
+        fail("[%s] expected a clean exit (0) after %s, got rc=%s"
+             % (case, name, proxy.returncode), output)
 
     summary = re.search(summary_pattern(held_port, "interrupted", len(payload), len(payload)),
                         output)
     if summary is None:
-        fail("[ctrl-c] the held connection was not summarized as interrupted, with its "
-             "%d B each way" % len(payload), output)
-    shutdown_at = output.find("Received shutdown signal, stopping listener.")
-    if shutdown_at < 0 or summary.start() < shutdown_at:
-        fail("[ctrl-c] the interrupted summary must follow the shutdown line", output)
+        fail("[%s] the held connection was not summarized as interrupted, with its "
+             "%d B each way" % (case, len(payload)), output)
+    shutdown_line = "Received shutdown signal (%s), stopping listener." % name
+    shutdown_at = output.find(shutdown_line)
+    if shutdown_at < 0:
+        fail("[%s] the shutdown line %r was not logged" % (case, shutdown_line), output)
+    if summary.start() < shutdown_at:
+        fail("[%s] the interrupted summary must follow the shutdown line" % case, output)
     accepted = sorted(re.findall(r"\[#(\d+)\] Incoming connection from ", output))
     closed = sorted(re.findall(r"\[#(\d+)\] Closed connection from ", output))
     if accepted != closed:
-        fail("[ctrl-c] every accepted connection must have exactly one close summary "
-             "(accepted %s, summarized %s)" % (accepted, closed), output)
-    print("OK [ctrl-c] proxy shut down cleanly on SIGINT (rc=0), summarizing open connections")
+        fail("[%s] every accepted connection must have exactly one close summary "
+             "(accepted %s, summarized %s)" % (case, accepted, closed), output)
+    print("OK [%s] proxy shut down cleanly on %s (rc=0), summarizing open connections"
+          % (case, name))
+
+
+def test_shutdown_signals(binary):
+    """Every shutdown signal stops the proxy cleanly (see check_clean_shutdown).
+
+    On POSIX: SIGINT (Ctrl-C), SIGTERM (what `kill`, `docker stop` and `systemctl
+    stop` send) and SIGHUP (the terminal was closed). On Windows only Ctrl-Break,
+    the one console event a test can send to a single process: it must be started
+    in a process group of its own, and such a process never gets Ctrl-C at all.
+    Closing the console window is tested by hand. Sending the event needs a console
+    to send it through, so the case is skipped on a runner without one."""
+    if platform.system() == "Windows":
+        def ctrl_break(proxy):
+            try:
+                proxy.send_signal(signal.CTRL_BREAK_EVENT)
+            except OSError as error:
+                raise CannotSignal("Ctrl-Break cannot be sent here: %s" % error)
+
+        check_clean_shutdown(binary, "shutdown:Ctrl-Break", "Ctrl-Break", ctrl_break,
+                             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP})
+        return
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        check_clean_shutdown(binary, "shutdown:" + signum.name, signum.name,
+                             lambda proxy, signum=signum: proxy.send_signal(signum))
+
+
+def test_ignored_signals_stay_ignored(binary):
+    """A proxy started with SIGTERM and SIGHUP ignored keeps ignoring them, as it did
+    before it handled them: `nohup` starts a program with SIGHUP ignored precisely
+    so that closing the terminal does not stop it.
+
+    The proxy still serves a new client after both signals, and SIGINT (which it
+    always handles) then stops it cleanly. SIGINT must be the only shutdown signal it
+    reports: had an ignored one reached it, that one would have been reported, or
+    SIGINT would have counted as a second signal and forced a non-zero exit."""
+    if platform.system() == "Windows":
+        print("SKIP [ignored-signals] POSIX signals only")
+        return
+
+    echo_server, echo_port = start_echo_server()
+    ignored = (signal.SIGTERM, signal.SIGHUP)
+    # A program inherits the signals ignored at exec, which is how `nohup` works. This
+    # process ignores them only while it starts the proxy.
+    previous = [(signum, signal.signal(signum, signal.SIG_IGN)) for signum in ignored]
+    try:
+        proxy, proxy_port = start_proxy(binary, echo_port, level="info")
+    finally:
+        for signum, handler in previous:
+            signal.signal(signum, handler)
+    payload = bytes([0x1F, 0x2E, 0x3D])
+
+    def drive():
+        """Send the ignored signals, relay, then SIGINT. Returns a problem, or None."""
+        if not wait_for_listener(proxy_port):
+            return "proxy did not start listening"
+        for signum in ignored:
+            proxy.send_signal(signum)
+        try:
+            with socket.create_connection((HOST, proxy_port), timeout=IO_TIMEOUT) as client:
+                client.settimeout(IO_TIMEOUT)
+                client.sendall(payload)
+                received = recv_exact(client, len(payload))
+        except OSError as error:  # a reset, say: the proxy was shutting down
+            received = error
+        if received != payload:
+            return ("the proxy stopped relaying after the ignored SIGTERM and SIGHUP "
+                    "(got %r)" % (received,))
+        proxy.send_signal(signal.SIGINT)
+        try:
+            proxy.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return "proxy did not exit within 5s of SIGINT"
+        return None
+
+    try:
+        problem = drive()
+    finally:
+        echo_server.close()
+        if proxy.poll() is None:
+            proxy.kill()
+        output = proxy.communicate()[0]
+
+    if problem is not None:
+        fail("[ignored-signals] " + problem, output)
+    if proxy.returncode != 0:
+        fail("[ignored-signals] expected a clean exit (0) after SIGINT, got rc=%s"
+             % proxy.returncode, output)
+    reported = re.findall(r"Received (?:a second )?shutdown signal \((\w+)\)", output)
+    if reported != ["SIGINT"]:
+        fail("[ignored-signals] SIGINT must be the only shutdown signal reported, got %s"
+             % reported, output)
+    print("OK [ignored-signals] SIGTERM and SIGHUP ignored at startup stay ignored; "
+          "SIGINT still stops the proxy")
+
+
+def test_second_signal_forces_exit(binary):
+    """A second shutdown signal ends the proxy at once, with the status the signal's
+    default action would have left (128 + its number), however stuck the clean
+    shutdown that the first one started is.
+
+    Here that shutdown is stuck for good: the proxy's output pipe is never read, so
+    once it is full, writing a log line blocks — first the relay's payload lines,
+    then the shutdown line itself. (A full pipe is the deterministic stand-in for any
+    shutdown that hangs, such as one waiting for a DNS lookup that never answers.)
+    Before the proxy handled a second signal, tokio swallowed it, and such a proxy
+    could only be killed."""
+    if platform.system() == "Windows":
+        print("SKIP [second-signal] POSIX signals only")
+        return
+
+    echo_server, echo_port = start_echo_server()
+    proxy, proxy_port = start_proxy(binary, echo_port, level="debug")
+    # Deliberately no drain thread: the proxy's output pipe must fill up. Its output
+    # is therefore read once, after the proxy has exited, in the cleanup below.
+    stop = threading.Event()
+    # Bytes the client has sent or got back, and when it last did either.
+    moved = {"bytes": 0, "at": time.monotonic()}
+    client = None
+
+    def pump():
+        chunk = bytes(range(256)) * 64
+        try:
+            while not stop.is_set():
+                client.sendall(chunk)
+                moved["bytes"] += len(chunk)
+                moved["at"] = time.monotonic()
+        except OSError:
+            pass  # closed by the cleanup, or by the proxy's exit
+
+    def sink():
+        try:
+            while not stop.is_set():
+                data = client.recv(65536)
+                if not data:
+                    return
+                moved["bytes"] += len(data)
+                moved["at"] = time.monotonic()
+        except OSError:
+            pass
+
+    def drive():
+        """Stall the proxy, then signal it twice. Returns (problem, seconds the
+        proxy took to exit after the second signal); `problem` is None on success."""
+        nonlocal client
+        if not wait_for_listener(proxy_port):
+            return "proxy did not start listening", None
+        client = socket.create_connection((HOST, proxy_port), timeout=IO_TIMEOUT)
+        threading.Thread(target=pump, daemon=True).start()
+        threading.Thread(target=sink, daemon=True).start()
+        # The relay stalls once a payload line no longer fits in the pipe, possibly
+        # before anything is echoed: both directions are one task, which the first
+        # blocked line stops. The client's sends then block too, once the socket
+        # buffers are full. Wait (bounded) until it has moved some bytes, and then
+        # none for a second.
+        deadline = time.monotonic() + START_TIMEOUT
+        while moved["bytes"] == 0 or time.monotonic() - moved["at"] < 1.0:
+            if time.monotonic() > deadline:
+                return ("the relay never stalled on the full output pipe (%d B moved)"
+                        % moved["bytes"]), None
+            time.sleep(0.05)
+        proxy.send_signal(signal.SIGINT)
+        try:
+            proxy.wait(timeout=1)
+            return ("the clean shutdown finished (rc=%s) although the output pipe was "
+                    "full, so the second signal went untested" % proxy.returncode), None
+        except subprocess.TimeoutExpired:
+            pass  # still shutting down, as it must be
+        sent_at = time.monotonic()
+        proxy.send_signal(signal.SIGINT)
+        try:
+            proxy.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return "the proxy was still running 5s after a second SIGINT", None
+        return None, time.monotonic() - sent_at
+
+    try:
+        problem, took = drive()
+    finally:
+        stop.set()
+        if client is not None:
+            try:
+                client.shutdown(socket.SHUT_RDWR)  # wakes the pump and the sink
+            except OSError:
+                pass
+            client.close()
+        echo_server.close()
+        if proxy.poll() is None:
+            proxy.kill()
+        output = proxy.communicate()[0]
+
+    # The output is mostly payload lines: its end is what explains a failure.
+    tail = "\n".join(output.splitlines()[-15:]) + "\n"
+    if problem is not None:
+        fail("[second-signal] " + problem, tail)
+    expected = 128 + signal.SIGINT
+    if proxy.returncode != expected:
+        fail("[second-signal] expected exit status %d after a second SIGINT, got rc=%s"
+             % (expected, proxy.returncode), tail)
+    print("OK [second-signal] a second SIGINT ended a stuck shutdown at once (rc=%d, "
+          "%.1fs)" % (expected, took))
 
 
 def test_http(binary):
@@ -1495,7 +1714,9 @@ def main():
     test_self_target(binary)
     test_threads(binary)
     test_peer_recipes(binary)
-    test_ctrl_c(binary)
+    test_shutdown_signals(binary)
+    test_ignored_signals_stay_ignored(binary)
+    test_second_signal_forces_exit(binary)
     print("integration test passed")
 
 
