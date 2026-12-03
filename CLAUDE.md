@@ -782,27 +782,38 @@ covers several cases:
   the ids of the `Incoming connection` and `Closed connection` lines match one to one
   (the readiness probe included). Two pairs sent back to back must also be one clean
   shutdown: SIGTERM+SIGHUP (systemd's `SendSIGHUP=yes`; a hang-up never forces) and
-  SIGINT+SIGTERM (the 500 ms same-request window); their line may name either signal.
-  Each POSIX case starts the proxy with the signals it sends at `SIG_DFL`
+  SIGINT+SIGTERM (within the 500 ms same-request window); their line may name either
+  signal. Here the clean exit races the pair's second signal and can come first,
+  hiding a forced exit (locally, a build without the window still passed 2 runs in
+  100), so the window itself is pinned by the **second signal** case below. Each
+  POSIX case starts the proxy with the signals it sends at `SIG_DFL`
   (`signal_dispositions`), so a runner started under `nohup` cannot hand its ignored
   SIGHUP down to the proxy. Ctrl-Break is the one console event a test can send to a
-  single process: the proxy is started with `CREATE_NEW_PROCESS_GROUP` (such a process
-  never gets Ctrl-C at all), and the case is skipped if the event cannot be sent while
-  the proxy runs (no console). Closing the console window, and closing the terminal of
-  a foreground proxy (two SIGHUPs, needs a pty and an interactive shell), are tested by
-  hand.
+  single process: the proxy is started with `CREATE_NEW_PROCESS_GROUP` (such a
+  process never gets Ctrl-C at all), and `send_ctrl_break` skips the case if the event
+  cannot be sent while the proxy runs (no console). Closing the console window, and
+  closing the terminal of a foreground proxy (two SIGHUPs, needs a pty and an
+  interactive shell), are tested by hand.
 - **ignored signals** (POSIX) — a proxy started with SIGTERM and SIGHUP ignored (as
   `nohup` does for SIGHUP; the script ignores them only while it spawns the proxy,
   since a child inherits ignored signals across exec) keeps serving a new client after
   both, and SIGINT is then the only shutdown signal it reports. A proxy that listened
   regardless fails here with a reset or a forced exit.
-- **second signal** (POSIX) — the proxy's output pipe is left unread until it is full,
-  so the clean shutdown after a first SIGINT cannot finish (any log write blocks). A
-  SIGHUP a second later must not end it (a hang-up never forces an exit); a second
-  SIGINT a second after that must end it at once, with status `130`. The relay's stall
-  is detected by the client making no progress for a second in either direction: it can
-  stall before anything is echoed, since both directions are one task, which the first
-  blocked log write stops. The proxy's output is read once, after it has exited.
+- **second signal** — the proxy's output pipe is left unread until it is full, so the
+  clean shutdown after the first request cannot finish (any log write blocks): the
+  proxy can end only by a forced exit, which no clean exit can then hide. On POSIX the
+  first request is SIGINT and SIGTERM sent back to back, and the SIGTERM, within
+  500 ms of the SIGINT, must not end it (the same-request window, pinned
+  deterministically here). A SIGHUP a second later must not either (a hang-up never
+  forces an exit); a second SIGINT a second after that must end it at once, with
+  status `130`. On Windows a second Ctrl-Break a second after the first must end it
+  with `0xC000013A` (process group and skip as in the Ctrl-Break case). The window is
+  checked on POSIX only: two events of one kind sent back to back may reach the proxy
+  as one (as two SIGINTs may), and Ctrl-Break is the only event a test can send on
+  Windows. The relay's stall is detected by the client making no progress for a second
+  in either direction: it can stall before anything is echoed, since both directions
+  are one task, which the first blocked log write stops. The proxy's output is read
+  once, after it has exited.
 
 It uses only the Python standard library (no `pip` packages), so it runs the same
 on Linux/macOS/Windows. Run it manually with:
@@ -883,8 +894,9 @@ Invariants to keep when editing it:
   ubuntu/macos/windows × stable/beta/nightly.
 - **integration** — builds the binary and runs the black-box
   [`scripts/integration_test.py`](scripts/integration_test.py), including the
-  manual-testing peers' `ci` recipes, on ubuntu/macos/windows (the POSIX signal cases
-  are skipped on Windows, which sends Ctrl-Break instead).
+  manual-testing peers' `ci` recipes, on ubuntu/macos/windows (on Windows the shutdown
+  and second-signal cases send Ctrl-Break instead, and the POSIX-only ignored-signals
+  case is skipped).
 - **coverage** — `cargo llvm-cov` (source-based LLVM coverage, stable toolchain +
   the `llvm-tools` component) on ubuntu, printing a per-file summary to the job
   summary. It always passes `--ignore-filename-regex 'src/tests'`: the tests are

@@ -895,6 +895,20 @@ class CannotSignal(Exception):
     skipped, not failed."""
 
 
+def send_ctrl_break(proxy):
+    """Send Ctrl-Break to `proxy` (Windows). It is the one console event a test can
+    send to a single process: the proxy must have been started in a process group of
+    its own (CREATE_NEW_PROCESS_GROUP), and such a process never gets Ctrl-C at all.
+    Sending the event needs a console to send it through, so on a runner without one
+    this raises CannotSignal, which skips the case. It does so only while the proxy
+    still runs: a proxy that already exited goes on to the case's exit status check."""
+    try:
+        proxy.send_signal(signal.CTRL_BREAK_EVENT)
+    except OSError as error:
+        if proxy.poll() is None:
+            raise CannotSignal("Ctrl-Break cannot be sent here: %s" % error)
+
+
 def check_clean_shutdown(binary, case, names, send, popen_kwargs=None, signums=()):
     """Stop the proxy with `send(proxy)` while one client is held open mid-
     conversation, and check that it shut down cleanly: exit status 0, one shutdown
@@ -978,26 +992,17 @@ def test_shutdown_signals(binary):
     signals sent back to back, which must still be one clean shutdown, not a forced
     exit: one request to stop can arrive as several signals. SIGTERM with SIGHUP is
     what systemd sends with `SendSIGHUP=yes` (a hang-up never forces an exit), and
-    SIGINT with SIGTERM pins that even signals which can force an exit count as the
-    same request within half a second of the first. (The pair's shutdown line may
-    name either signal.)
+    SIGINT with SIGTERM, two signals that can each force an exit, must be one request
+    too, coming within half a second of each other. (The pair's shutdown line may
+    name either signal.) Here a clean exit could also come before a wrongly forced
+    one, so it is test_second_signal_forces_exit, whose shutdown cannot finish, that
+    pins the half-second window.
 
-    On Windows only Ctrl-Break, the one console event a test can send to a single
-    process: it must be started in a process group of its own, and such a process
-    never gets Ctrl-C at all. Closing the console window is tested by hand. Sending
-    the event needs a console to send it through, so the case is skipped on a runner
-    without one."""
+    On Windows only Ctrl-Break (see send_ctrl_break). Closing the console window is
+    tested by hand."""
     if platform.system() == "Windows":
-        def ctrl_break(proxy):
-            try:
-                proxy.send_signal(signal.CTRL_BREAK_EVENT)
-            except OSError as error:
-                # Skip only when the proxy is fine and the event could not be sent. A
-                # proxy that already exited goes on to the exit status check instead.
-                if proxy.poll() is None:
-                    raise CannotSignal("Ctrl-Break cannot be sent here: %s" % error)
-
-        check_clean_shutdown(binary, "shutdown:Ctrl-Break", ("Ctrl-Break",), ctrl_break,
+        check_clean_shutdown(binary, "shutdown:Ctrl-Break", ("Ctrl-Break",),
+                             send_ctrl_break,
                              {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP})
         return
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -1077,27 +1082,73 @@ def test_ignored_signals_stay_ignored(binary):
 
 
 def test_second_signal_forces_exit(binary):
-    """A second Ctrl-C ends the proxy at once, with the status a shell shows for a
-    program that SIGINT ended (128 + 2), however stuck the clean shutdown that the
-    first one started is — while a hang-up (SIGHUP) in between does not: a hang-up
-    never forces an exit, as one hang-up can arrive as two signals.
+    """A second request to stop ends the proxy at once, however stuck the clean
+    shutdown that the first one started is, with the status a shell shows for a
+    program that the signal ended — while signals that never force an exit leave that
+    shutdown running.
 
-    Here that shutdown is stuck for good: the proxy's output pipe is never read, so
+    Here the shutdown is stuck for good: the proxy's output pipe is never read, so
     once it is full, writing a log line blocks — first the relay's payload lines,
     then the shutdown line itself. (A full pipe is the deterministic stand-in for any
     shutdown that hangs, such as one waiting for a DNS lookup that never answers.)
-    Each later signal is sent over half a second after the first, past the window in
-    which signals count as part of the same request. Before the proxy handled a
-    second signal, tokio swallowed it, and such a proxy could only be killed."""
+    The proxy can then end only by a forced exit, so a signal that wrongly forced one
+    cannot be hidden by a clean exit that came first.
+
+    On POSIX the first request is SIGINT and SIGTERM sent back to back: the SIGTERM,
+    within half a second of the first signal, is part of the same request. A SIGHUP a
+    second later must not end the proxy either (a hang-up never forces an exit, as
+    one hang-up can arrive as two signals), but a second SIGINT a second after that
+    must, with status 130 (128 + 2).
+
+    On Windows a second Ctrl-Break, a second after the first, must end it with
+    STATUS_CONTROL_C_EXIT (see send_ctrl_break). Two events of one kind sent back to
+    back may reach the proxy as one, as two SIGINTs may, and Ctrl-Break is the only
+    event a test can send there: so the half-second window, the same code on every
+    platform, is checked on POSIX only.
+
+    Before the proxy handled a second signal, tokio swallowed it, and such a proxy
+    could only be killed."""
+
+    def sender(*signums):
+        """A step that sends `signums` back to back."""
+        def send(proxy):
+            for signum in signums:
+                proxy.send_signal(signum)
+        return send
+
+    # The steps the proxy must keep running after, each as (what is sent, how, why it
+    # must keep running), then the second request to stop as (what is sent, how),
+    # which must end the proxy with `status`.
     if platform.system() == "Windows":
-        print("SKIP [second-signal] POSIX signals only")
-        return
+        popen_kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        defaults = ()
+        must_not_end = [
+            ("Ctrl-Break", send_ctrl_break,
+             "the shutdown cannot finish with the output pipe full"),
+        ]
+        must_end = ("a second Ctrl-Break", send_ctrl_break)
+        status, status_text = 0xC000013A, "0xC000013A"
+    else:
+        popen_kwargs = None
+        # SIGTERM and SIGHUP at their default disposition, so the proxy listens for
+        # them: one it ignored (a runner started under `nohup` would pass SIGHUP on
+        # ignored) could not force an exit either, and the checks that they do not
+        # would pass vacuously. SIGINT it listens for anyway.
+        defaults = (signal.SIGTERM, signal.SIGHUP)
+        must_not_end = [
+            ("SIGINT and SIGTERM sent back to back", sender(signal.SIGINT, signal.SIGTERM),
+             "the shutdown cannot finish with the output pipe full, and the SIGTERM, "
+             "within half a second of the SIGINT, is part of the same request"),
+            ("SIGHUP", sender(signal.SIGHUP), "a hang-up never forces an exit"),
+        ]
+        must_end = ("a second SIGINT", sender(signal.SIGINT))
+        status = 128 + signal.SIGINT
+        status_text = str(status)
 
     echo_server, echo_port = start_echo_server()
-    # SIGHUP at its default disposition, so the proxy listens for it: a SIGHUP it
-    # ignored could not force an exit either, and the check below would pass vacuously.
-    with signal_dispositions(signal.SIG_DFL, (signal.SIGHUP,)):
-        proxy, proxy_port = start_proxy(binary, echo_port, level="debug")
+    with signal_dispositions(signal.SIG_DFL, defaults):
+        proxy, proxy_port = start_proxy(binary, echo_port, level="debug",
+                                        popen_kwargs=popen_kwargs)
     # Deliberately no drain thread: the proxy's output pipe must fill up. Its output
     # is therefore read once, after the proxy has exited, in the cleanup below.
     stop = threading.Event()
@@ -1127,8 +1178,9 @@ def test_second_signal_forces_exit(binary):
             pass
 
     def drive():
-        """Stall the proxy, then send SIGINT, SIGHUP and SIGINT. Returns (problem,
-        seconds the proxy took to exit after the last); `problem` is None on success."""
+        """Stall the proxy, then take the steps. Returns (problem, seconds the proxy
+        took to exit after the last); `problem` is None on success. Raises
+        CannotSignal when a step cannot be sent here."""
         nonlocal client
         if not wait_for_listener(proxy_port):
             return "proxy did not start listening", None
@@ -1146,30 +1198,28 @@ def test_second_signal_forces_exit(binary):
                 return ("the relay never stalled on the full output pipe (%d B moved)"
                         % moved["bytes"]), None
             time.sleep(0.05)
-        proxy.send_signal(signal.SIGINT)
-        try:
-            proxy.wait(timeout=1)
-            return ("the clean shutdown finished (rc=%s) although the output pipe was "
-                    "full, so the second signal went untested" % proxy.returncode), None
-        except subprocess.TimeoutExpired:
-            pass  # still shutting down, as it must be
-        proxy.send_signal(signal.SIGHUP)
-        try:
-            proxy.wait(timeout=1)
-            return ("a SIGHUP during the shutdown forced an exit (rc=%s), but a hang-up "
-                    "must never force one" % proxy.returncode), None
-        except subprocess.TimeoutExpired:
-            pass  # a hang-up never forces an exit
+        for sent, send, why in must_not_end:
+            send(proxy)
+            try:
+                proxy.wait(timeout=1)
+                return ("the proxy exited (rc=%s) within a second of %s, but %s"
+                        % (proxy.returncode, sent, why)), None
+            except subprocess.TimeoutExpired:
+                pass  # still shutting down, as it must be
+        sent, send = must_end
         sent_at = time.monotonic()
-        proxy.send_signal(signal.SIGINT)
+        send(proxy)
         try:
             proxy.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            return "the proxy was still running 5s after a second SIGINT", None
+            return "the proxy was still running 5s after %s" % sent, None
         return None, time.monotonic() - sent_at
 
+    skipped = None
     try:
         problem, took = drive()
+    except CannotSignal as reason:
+        skipped = reason
     finally:
         stop.set()
         if client is not None:
@@ -1183,16 +1233,20 @@ def test_second_signal_forces_exit(binary):
             proxy.kill()
         output = proxy.communicate()[0]
 
+    if skipped is not None:
+        print("SKIP [second-signal] %s" % skipped)
+        return
     # The output is mostly payload lines: its end is what explains a failure.
     tail = "\n".join(output.splitlines()[-15:]) + "\n"
     if problem is not None:
         fail("[second-signal] " + problem, tail)
-    expected = 128 + signal.SIGINT
-    if proxy.returncode != expected:
-        fail("[second-signal] expected exit status %d after a second SIGINT, got rc=%s"
-             % (expected, proxy.returncode), tail)
-    print("OK [second-signal] a SIGHUP left a stuck shutdown running; a second SIGINT "
-          "ended it at once (rc=%d, %.1fs)" % (expected, took))
+    if proxy.returncode != status:
+        fail("[second-signal] expected exit status %s after %s, got rc=%s"
+             % (status_text, must_end[0], proxy.returncode), tail)
+    print("OK [second-signal] a stuck shutdown kept running after %s; %s ended it at "
+          "once (rc=%s, %.1fs)"
+          % (", then ".join(step[0] for step in must_not_end), must_end[0], status_text,
+             took))
 
 
 def test_http(binary):
