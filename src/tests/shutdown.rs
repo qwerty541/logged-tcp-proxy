@@ -1,5 +1,6 @@
 //! Shutdown signals: the names the shutdown lines show, the status a forced exit (a
-//! second signal) leaves, and that the first signal stops the listener.
+//! second request to stop) leaves and which signals never force one, and that the
+//! first signal stops the listener.
 //!
 //! No signal is sent here. Listening for one would capture it for the whole test
 //! process, so the signals themselves, and the forced exit, are covered by the
@@ -44,34 +45,32 @@ fn signals_are_named_as_the_platform_names_them() {
     );
 }
 
-/// A forced exit leaves the status that the signal's default action would have: on
-/// Unix, the 128 + signal number a shell reports for a process the signal killed. The
-/// statuses are spelled out, not computed from `libc`'s constants as the code is: they
-/// are what users and scripts see, and POSIX fixes these three signal numbers.
+/// A forced exit leaves the status a shell shows for a program that the signal ended:
+/// on Unix, 128 + the signal's number. The statuses are spelled out, not computed from
+/// `libc`'s constants as the code is: they are what users and scripts see, and POSIX
+/// fixes these signal numbers. A hang-up never forces an exit, so it has no status.
 #[cfg(unix)]
 #[test]
-fn forced_exit_status_is_the_one_the_signal_would_have_left() {
-    assert_eq!(ShutdownSignal::Interrupt.forced_exit_status(), 130);
-    assert_eq!(ShutdownSignal::Terminate.forced_exit_status(), 143);
-    assert_eq!(ShutdownSignal::Hangup.forced_exit_status(), 129);
+fn forced_exit_status_is_what_a_shell_shows_and_a_hang_up_has_none() {
+    assert_eq!(ShutdownSignal::Interrupt.forced_exit_status(), Some(130));
+    assert_eq!(ShutdownSignal::Terminate.forced_exit_status(), Some(143));
+    assert_eq!(ShutdownSignal::Hangup.forced_exit_status(), None);
 }
 
-/// A forced exit leaves the status that the event's default action would have: on
-/// Windows, `STATUS_CONTROL_C_EXIT` (0xC000013A) for each of them.
+/// A forced exit leaves the status Windows gives a console program that Ctrl-C or
+/// Ctrl-Break ends: `STATUS_CONTROL_C_EXIT` (0xC000013A). Closing the console window is
+/// a hang-up, which never forces an exit, so it has no status.
 #[cfg(windows)]
 #[test]
-fn forced_exit_status_is_the_one_the_signal_would_have_left() {
-    for signal in [
-        ShutdownSignal::Interrupt,
-        ShutdownSignal::Break,
-        ShutdownSignal::ConsoleClose,
-    ] {
+fn forced_exit_status_is_what_a_shell_shows_and_a_hang_up_has_none() {
+    for signal in [ShutdownSignal::Interrupt, ShutdownSignal::Break] {
         assert_eq!(
-            signal.forced_exit_status() as u32,
-            0xC000_013A,
+            signal.forced_exit_status().map(|status| status as u32),
+            Some(0xC000_013A),
             "the forced exit status on {signal}"
         );
     }
+    assert_eq!(ShutdownSignal::ConsoleClose.forced_exit_status(), None);
 }
 
 /// The signal stopping the listener in `shutdown_signal_stops_the_listener`, and the

@@ -2,8 +2,10 @@
 //!
 //! The first shutdown signal stops the proxy cleanly: the listener stops accepting, and
 //! when `main` then drops the runtime, every connection still open is interrupted and
-//! logs its `(interrupted)` close summary. A second one, while that shutdown is still
-//! under way, ends the process at once ([`force_exit`]).
+//! logs its `(interrupted)` close summary. A second request to stop, while that shutdown
+//! is still under way, ends the process at once ([`force_exit`]). Only a deliberate one
+//! counts: a hang-up never does, and nothing that arrives within [`SAME_REQUEST`] of the
+//! first signal does (see [`ShutdownSignal::forced_exit_status`]).
 //!
 //! The shutdown signals are:
 //!
@@ -26,6 +28,7 @@ use std::process;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::oneshot;
 
 /// A signal that asked the proxy to shut down.
@@ -51,26 +54,39 @@ pub(crate) enum ShutdownSignal {
 }
 
 impl ShutdownSignal {
-    /// The exit status of a forced exit on this signal ([`force_exit`]): the one the
-    /// signal's default action would have left. On Unix that is death by the signal,
-    /// which a shell reports as 128 + its number (130 for SIGINT, 143 for SIGTERM, 129
-    /// for SIGHUP). On Windows it is `STATUS_CONTROL_C_EXIT`, the status Windows gives a
-    /// console process that it ends on any of these events.
-    pub(crate) fn forced_exit_status(self) -> i32 {
+    /// The exit status of a forced exit on this signal ([`force_exit`]), or `None` for
+    /// a signal that never forces an exit.
+    ///
+    /// A hang-up — SIGHUP, or the console window closing — reports that the terminal
+    /// went away. Nobody sends one to cut short a shutdown that hangs, and one hang-up
+    /// can arrive as two: closing the terminal of a proxy that runs in the foreground
+    /// sends SIGHUP from the shell, which passes it on to its jobs, and then from the
+    /// kernel, as the shell exits. So a hang-up starts a clean shutdown, but never cuts
+    /// one short.
+    ///
+    /// The status is the one a shell shows for a program that the signal ended: 128 +
+    /// the signal's number on Unix (130 for SIGINT, 143 for SIGTERM), and on Windows
+    /// `STATUS_CONTROL_C_EXIT`, which Windows gives a console program that Ctrl-C or
+    /// Ctrl-Break ends. It is an ordinary exit status all the same: a parent that reads
+    /// the wait status itself (Python's `returncode`, systemd) sees an exit, not a death
+    /// by the signal.
+    pub(crate) fn forced_exit_status(self) -> Option<i32> {
         #[cfg(unix)]
         {
-            let number = match self {
-                Self::Interrupt => libc::SIGINT,
-                Self::Terminate => libc::SIGTERM,
-                Self::Hangup => libc::SIGHUP,
-            };
-            128 + number
+            match self {
+                Self::Interrupt => Some(128 + libc::SIGINT),
+                Self::Terminate => Some(128 + libc::SIGTERM),
+                Self::Hangup => None,
+            }
         }
         #[cfg(windows)]
         {
-            // STATUS_CONTROL_C_EXIT (0xC000013A), as the `i32` that `process::exit`
-            // takes and hands on to `ExitProcess` unchanged.
-            0xC000_013A_u32 as i32
+            match self {
+                // STATUS_CONTROL_C_EXIT (0xC000013A), as the `i32` that `process::exit`
+                // takes and hands on to `ExitProcess` unchanged.
+                Self::Interrupt | Self::Break => Some(0xC000_013A_u32 as i32),
+                Self::ConsoleClose => None,
+            }
         }
     }
 }
@@ -99,15 +115,25 @@ impl fmt::Display for ShutdownSignal {
 /// How long [`force_exit`] waits for its warning to be logged before it exits anyway.
 const FORCED_EXIT_LOG_WAIT: Duration = Duration::from_millis(100);
 
+/// How long after the first shutdown signal further signals still count as part of
+/// the same request to stop, and so never force an exit. One request can arrive as
+/// several signals within a millisecond or so: a wrapper (such as `npm run`) may pass
+/// on the Ctrl-C that the terminal already sent to its whole process group, and a
+/// service manager may send SIGTERM and SIGHUP together. Someone who repeats Ctrl-C
+/// because the shutdown hangs does so later than this.
+const SAME_REQUEST: Duration = Duration::from_millis(500);
+
 /// Start listening for shutdown signals, on a thread of its own, and return once they
 /// are listened for. From then on, every shutdown signal stops the proxy cleanly
-/// rather than by the signal's default action. A failure is returned before the thread
-/// listens for anything, so the signals keep their default actions.
+/// rather than by the signal's default action. A failure is returned before the proxy
+/// serves anything, and `main` then exits.
 ///
 /// The returned future resolves with the first shutdown signal. The thread then keeps
-/// listening, and a second shutdown signal ends the process ([`force_exit`]): once tokio
-/// has listened for a signal, it captures that signal for the rest of the process, so
-/// nothing else would ever act on it.
+/// listening, and a second request to stop — a signal that can force an exit
+/// ([`ShutdownSignal::forced_exit_status`]), arriving [`SAME_REQUEST`] or longer after
+/// the first — ends the process ([`force_exit`]). Once tokio has listened for a signal,
+/// it captures that signal for the rest of the process, so nothing else would ever act
+/// on it.
 pub(crate) fn listen() -> io::Result<impl Future<Output = ShutdownSignal>> {
     let (listening_tx, listening_rx) = mpsc::channel();
     let (first_tx, first_rx) = oneshot::channel();
@@ -134,10 +160,20 @@ pub(crate) fn listen() -> io::Result<impl Future<Output = ShutdownSignal>> {
                     }
                 };
                 let _ = listening_tx.send(Ok(()));
+                let first = signals.recv().await;
+                let first_at = Instant::now();
                 // `main` drops the receiver only when it is exiting anyway, after a
                 // startup failure, so a first signal nobody receives needs no handling.
-                let _ = first_tx.send(signals.recv().await);
-                force_exit(signals.recv().await);
+                let _ = first_tx.send(first);
+                loop {
+                    let signal = signals.recv().await;
+                    if first_at.elapsed() < SAME_REQUEST {
+                        continue; // part of the first request
+                    }
+                    if let Some(status) = signal.forced_exit_status() {
+                        force_exit(signal, status);
+                    }
+                }
             });
         })?;
     match listening_rx.recv() {
@@ -159,8 +195,8 @@ pub(crate) fn listen() -> io::Result<impl Future<Output = ShutdownSignal>> {
     })
 }
 
-/// End the process at once, on a second shutdown signal. The shutdown the first one
-/// started is abandoned, so connections still open get no close summary.
+/// End the process at once with `status`, on a second request to stop. The shutdown
+/// the first one started is abandoned, so connections still open get no close summary.
 ///
 /// The warning is logged on a thread of its own and waited for at most
 /// [`FORCED_EXIT_LOG_WAIT`]: logging blocks for as long as the output does, and output
@@ -170,7 +206,7 @@ pub(crate) fn listen() -> io::Result<impl Future<Output = ShutdownSignal>> {
 /// This is the only `process::exit` after startup, and it is not the end of a clean
 /// shutdown: that one returns from `main`, whose runtime drop is what logs the
 /// `(interrupted)` close summaries.
-fn force_exit(signal: ShutdownSignal) -> ! {
+fn force_exit(signal: ShutdownSignal, status: i32) -> ! {
     let (logged_tx, logged_rx) = mpsc::channel();
     // When the thread cannot start, `logged_tx` is dropped with it, and the wait below
     // ends at once.
@@ -181,7 +217,7 @@ fn force_exit(signal: ShutdownSignal) -> ! {
             let _ = logged_tx.send(());
         });
     let _ = logged_rx.recv_timeout(FORCED_EXIT_LOG_WAIT);
-    process::exit(signal.forced_exit_status())
+    process::exit(status)
 }
 
 /// The listeners for every shutdown signal: SIGINT, and SIGTERM and SIGHUP unless the
@@ -209,9 +245,12 @@ impl Signals {
     }
 
     /// The next shutdown signal. Cancel-safe, as each listener's `recv` is, so a signal
-    /// that arrives while this is being dropped is reported by the next call.
+    /// that arrives while this is being dropped is reported by the next call. Signals
+    /// that arrive together are reported in a fixed order, the deliberate ones before
+    /// the hang-up: SIGINT, SIGTERM, SIGHUP.
     async fn recv(&mut self) -> ShutdownSignal {
         tokio::select! {
+            biased;
             _ = self.interrupt.recv() => ShutdownSignal::Interrupt,
             _ = recv_if_listening(&mut self.terminate) => ShutdownSignal::Terminate,
             _ = recv_if_listening(&mut self.hangup) => ShutdownSignal::Hangup,
@@ -285,9 +324,12 @@ impl Signals {
     }
 
     /// The next shutdown event. Cancel-safe, as each listener's `recv` is, so an event
-    /// that arrives while this is being dropped is reported by the next call.
+    /// that arrives while this is being dropped is reported by the next call. Events
+    /// that arrive together are reported in a fixed order, the deliberate ones before
+    /// the hang-up: Ctrl-C, Ctrl-Break, the console window closing.
     async fn recv(&mut self) -> ShutdownSignal {
         tokio::select! {
+            biased;
             _ = self.ctrl_c.recv() => ShutdownSignal::Interrupt,
             _ = self.ctrl_break.recv() => ShutdownSignal::Break,
             _ = self.ctrl_close.recv() => ShutdownSignal::ConsoleClose,

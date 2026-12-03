@@ -79,6 +79,6 @@ fn main() {
     // and it must stay that way (no `shutdown_background()`, no `process::exit` on this
     // path): its drop cancels every connection still open, which is what logs each
     // one's `(interrupted)` close summary, and it waits for that before the process
-    // exits. A second shutdown signal meanwhile ends the process from the signal thread
+    // exits. A second request to stop meanwhile ends the process from the signal thread
     // instead (see `shutdown::listen`), without waiting for any of it.
 }

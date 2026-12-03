@@ -293,8 +293,8 @@ struct DirectionCounters {
 /// — unless `--no-close-summary` turned the summary off — every `Incoming
 /// connection` line is matched by exactly one `Closed connection` line, on every way
 /// a connection can end: including a shutdown signal (Ctrl-C, SIGTERM, ...), but not a
-/// killed process (SIGKILL) or a forced exit on a second shutdown signal, which run no
-/// destructors at all.
+/// killed process (SIGKILL, say, or `taskkill /F` on Windows) or a forced exit on a
+/// second request to stop, which run no destructors at all.
 ///
 /// It owns the connection's [`ConnLog`], which the handler borrows through
 /// [`conn_log`](Self::conn_log): the summary is one of the connection's lines, so it
