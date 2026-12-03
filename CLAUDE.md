@@ -55,16 +55,28 @@ All source lives in `src/`:
   `#[cfg]`-gated, so neither platform sees, or matches on, the other's. Its `Display`
   is the name the shutdown lines show (`SIGINT`, `SIGTERM`, `SIGHUP`; `Ctrl-C`,
   `Ctrl-Break`, `console window closed`), and `forced_exit_status` the status a forced
-  exit leaves: the one the signal's default action would have, 128 + its number on Unix,
-  `STATUS_CONTROL_C_EXIT` (`0xC000013A`) on Windows.
+  exit leaves — what a shell shows for a program the signal ended, 128 + its number on
+  Unix, `STATUS_CONTROL_C_EXIT` (`0xC000013A`) on Windows; an ordinary exit status
+  (`process::exit`), not a death by the signal — or `None` for a **hang-up**
+  (`Hangup`, `ConsoleClose`), which never forces an exit: it only reports that the
+  terminal went away, and one hang-up can arrive as two (closing the terminal of a
+  foreground proxy sends SIGHUP from the shell, which passes it on to its jobs, and
+  ~0.3 ms later from the kernel, as the shell exits — counted as a second request, that
+  forced an exit and lost most summaries).
   `listen()` spawns the `shutdown-signals` thread, which runs a current-thread runtime
   of its own (`enable_io`: the I/O driver delivers signals) for the rest of the process,
   and returns only once that thread listens — so from the `Listener bound` line on,
   every shutdown signal is handled. The future it returns resolves with the first
   signal (a `oneshot` across the two runtimes). The thread then keeps listening, and a
-  second signal calls `force_exit`: it logs a `warn` line on a thread of its own, waits
-  for it at most `FORCED_EXIT_LOG_WAIT` (100 ms — logging blocks on stuck output, one
-  reason a shutdown hangs), then calls `process::exit(forced_exit_status)`. Why a thread
+  second request to stop calls `force_exit`: a signal with a `forced_exit_status`,
+  arriving `SAME_REQUEST` (500 ms) or longer after the first — anything sooner is part
+  of the same request (a wrapper such as `npm run` passing on a Ctrl-C the terminal
+  already sent the whole process group; a service manager sending SIGTERM and SIGHUP
+  together). `force_exit` logs a `warn` line on a thread of its own, waits for it at
+  most `FORCED_EXIT_LOG_WAIT` (100 ms — logging blocks on stuck output, one reason a
+  shutdown hangs), then calls `process::exit`. `Signals::recv`'s `select!` is
+  `biased`, so signals that arrive together are reported deliberate-first (SIGINT,
+  SIGTERM, SIGHUP; Ctrl-C, Ctrl-Break, close) instead of at random. Why a thread
   and runtime of its own: once tokio has listened for a signal it captures that signal
   for the rest of the process, and the main thread cannot listen while `main` drops the
   proxy's runtime — the drop waits for every connection task and for blocking-pool work
@@ -257,7 +269,7 @@ All source lives in `src/`:
   `ConnStats::accepted` mints its `ConnLog` and logs the accept line, and its `Drop`
   logs the close summary, so — unless `--no-close-summary` turned the summary off —
   every accept line is matched by exactly one summary by construction (a killed
-  process — SIGKILL, or a forced exit on a second shutdown signal — runs no
+  process — SIGKILL, or a forced exit on a second request to stop — runs no
   destructors and prints none). Never create one for
   anything but an accepted connection. In between it collects what the summary
   reports: per direction a byte counter (`AtomicU64`, `Relaxed` on the same
@@ -458,11 +470,13 @@ Runtime failures are handled gracefully rather than by panicking:
   `(interrupted)` close summary after the `Received shutdown signal (<name>), stopping
   listener.` line — and the process exits `0`. No ports or connections are left behind
   after exit. SIGTERM and SIGHUP stay ignored when the proxy was started with them
-  ignored (`nohup`). A **second** shutdown signal exits at once (`shutdown::force_exit`),
-  after a best-effort `Received a second shutdown signal (<name>), exiting immediately.`
-  warning, with 128 + the signal's number (`0xC000013A` on Windows); connections still
-  open then get no summary. SIGKILL cannot be handled and prints nothing; SIGQUIT
-  keeps its default action.
+  ignored (`nohup`); SIGINT is always handled. A **second request to stop** — SIGINT or
+  SIGTERM (Ctrl-C or Ctrl-Break on Windows) at least 500 ms after the first signal;
+  never a hang-up — exits at once (`shutdown::force_exit`), after a best-effort
+  `Received a second shutdown signal (<name>), exiting immediately.` warning, with
+  128 + the signal's number (`0xC000013A` on Windows); connections still open then get
+  no summary. SIGKILL cannot be handled and prints nothing; SIGQUIT keeps its default
+  action.
 - **Failing to listen for the shutdown signals** — logged; `main` exits `1` before
   anything is bound (practically unreachable: the signal thread, or its runtime, would
   have to fail to start). Before the signal thread existed, a failed Ctrl-C
@@ -601,11 +615,12 @@ pins what each `--formatting` mode renders, where `--separator` is placed, and t
 the client stream keeps its payload at exactly the levels that print it, `debug` and
 `trace` (`client_stream_kinds`) —
 and [`shutdown`](src/tests/shutdown.rs) — the shutdown signals' names and
-forced-exit statuses as plain data (per platform, spelled out as literals), and
-`serve_until_shutdown` stopping on a `oneshot` standing in for the signal; no real
-signal is sent in-crate (listening would capture it for the whole test process), so
-the signals themselves, the ignored-at-startup rule and the forced exit are pinned by
-the black-box script),
+forced-exit statuses as plain data (per platform, spelled out as literals; `None` for
+the hang-ups, which never force an exit), and `serve_until_shutdown` stopping on a
+`oneshot` standing in for the signal; no real signal is sent in-crate (listening would
+capture it for the whole test process), so the signals themselves, the
+ignored-at-startup rule, the same-request window and the forced exit are pinned by the
+black-box script),
 plus two scaffolding-only modules:
 [`helpers`](src/tests/helpers.rs) and [`log_capture`](src/tests/log_capture.rs).
 Conventions that keep the tree tidy:
@@ -763,21 +778,29 @@ covers several cases:
 - **shutdown signals** — SIGINT, SIGTERM and SIGHUP on POSIX, and Ctrl-Break on
   Windows, each shut the proxy down with exit code `0` (`check_clean_shutdown`). A
   client held open mid-conversation gets an `(interrupted)` close summary with its
-  counts, after the shutdown line naming the signal, and the ids of the `Incoming
-  connection` and `Closed connection` lines match one to one (the readiness probe
-  included). Ctrl-Break is the one console event a test can send to a single process:
-  the proxy is started with `CREATE_NEW_PROCESS_GROUP` (such a process never gets
-  Ctrl-C at all), and the case is skipped if the runner has no console to send it
-  through. Closing the console window is tested by hand.
+  counts, after the one shutdown line, which names the signal, with no forced exit, and
+  the ids of the `Incoming connection` and `Closed connection` lines match one to one
+  (the readiness probe included). Two pairs sent back to back must also be one clean
+  shutdown: SIGTERM+SIGHUP (systemd's `SendSIGHUP=yes`; a hang-up never forces) and
+  SIGINT+SIGTERM (the 500 ms same-request window); their line may name either signal.
+  Each POSIX case starts the proxy with the signals it sends at `SIG_DFL`
+  (`signal_dispositions`), so a runner started under `nohup` cannot hand its ignored
+  SIGHUP down to the proxy. Ctrl-Break is the one console event a test can send to a
+  single process: the proxy is started with `CREATE_NEW_PROCESS_GROUP` (such a process
+  never gets Ctrl-C at all), and the case is skipped if the event cannot be sent while
+  the proxy runs (no console). Closing the console window, and closing the terminal of
+  a foreground proxy (two SIGHUPs, needs a pty and an interactive shell), are tested by
+  hand.
 - **ignored signals** (POSIX) — a proxy started with SIGTERM and SIGHUP ignored (as
   `nohup` does for SIGHUP; the script ignores them only while it spawns the proxy,
   since a child inherits ignored signals across exec) keeps serving a new client after
   both, and SIGINT is then the only shutdown signal it reports. A proxy that listened
   regardless fails here with a reset or a forced exit.
 - **second signal** (POSIX) — the proxy's output pipe is left unread until it is full,
-  so the clean shutdown after a first SIGINT cannot finish (any log write blocks); a
-  second SIGINT must end the process at once, with status `130`. The relay's stall is
-  detected by the client making no progress for a second in either direction: it can
+  so the clean shutdown after a first SIGINT cannot finish (any log write blocks). A
+  SIGHUP a second later must not end it (a hang-up never forces an exit); a second
+  SIGINT a second after that must end it at once, with status `130`. The relay's stall
+  is detected by the client making no progress for a second in either direction: it can
   stall before anything is echoed, since both directions are one task, which the first
   blocked log write stops. The proxy's output is read once, after it has exited.
 
