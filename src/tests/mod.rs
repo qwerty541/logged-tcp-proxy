@@ -27,4 +27,5 @@ mod idle_timeout;
 mod log_capture;
 mod real_protocols;
 mod relay;
+mod shutdown;
 mod teardown;

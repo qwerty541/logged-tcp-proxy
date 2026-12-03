@@ -34,6 +34,9 @@ tokio = { version = "1.54.1", features = [
     "time"
 ], default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.184"
+
 [dev-dependencies]
 tiny_http = "0.12.0"
 tokio-modbus = { version = "0.17.0", default-features = false, features = [

@@ -351,7 +351,7 @@ pub struct Arguments {
 
     /// Idle timeout for the connection, in seconds: the connection is closed once
     /// both directions have been silent for this long. If omitted, the proxy waits
-    /// indefinitely (until a peer closes the connection or Ctrl-C).
+    /// indefinitely (until a peer closes the connection or the proxy is stopped).
     #[arg(short = 't', long, value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_SECONDS))]
     pub timeout: Option<u64>,
 

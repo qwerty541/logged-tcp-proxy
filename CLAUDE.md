@@ -32,18 +32,66 @@ All source lives in `src/`:
 - [`src/main.rs`](src/main.rs) — entry point. Parses CLI arguments and refuses a
   `--remote-addr` that is the proxy's own listening address (a clap usage error, exit
   `2`, before anything is bound; see `args::remote_is_own_listener`), configures
-  `env_logger` (level, timestamp precision, no target/module path), then builds a
-  multi-threaded Tokio runtime by hand (`tokio::runtime::Builder::new_multi_thread`)
-  whose worker-thread count comes from `--threads` (default 4, instead of a
-  compile-time constant), and drives `conn::initialize_tcp_listener` on it via
-  `block_on`. A runtime that fails to build is logged and the process exits `1`.
-  After Ctrl-C the runtime must be **dropped normally** at the end of `main` (never
-  `shutdown_background()`, never a `process::exit` on the success path): its drop
-  cancels every connection still open, and dropping each connection's task is what
-  logs its `(interrupted)` close summary — the drop also waits for that to finish.
-  Only the black-box Ctrl-C case (POSIX only) would notice a change here: the in-crate
-  runtime-drop test builds and drops a runtime of its own, so it pins the mechanism,
-  not `main`.
+  `env_logger` (level, timestamp precision, no target/module path), starts listening
+  for the shutdown signals (`shutdown::listen`, before anything is bound; a failure is
+  logged and the process exits `1`), then builds a multi-threaded Tokio runtime by hand
+  (`tokio::runtime::Builder::new_multi_thread`) whose worker-thread count comes from
+  `--threads` (default 4, instead of a compile-time constant), and drives
+  `conn::initialize_tcp_listener` on it via `block_on`, handing it the future of the
+  first shutdown signal. A runtime that fails to build is logged and the process exits
+  `1`. After the first shutdown signal the runtime must be **dropped normally** at the
+  end of `main` (never `shutdown_background()`, never a `process::exit` on the success
+  path): its drop cancels every connection still open, and dropping each connection's
+  task is what logs its `(interrupted)` close summary — the drop also waits for that to
+  finish. Only the black-box shutdown cases (real signals on POSIX, Ctrl-Break on
+  Windows) would notice a change here: the in-crate runtime-drop test builds and drops a
+  runtime of its own, so it pins the mechanism, not `main`. The one `process::exit`
+  after startup is `shutdown::force_exit`, on a *second* signal, from the signal thread
+  — deliberately not the clean path.
+- [`src/shutdown.rs`](src/shutdown.rs) — the shutdown signals (a leaf module).
+  `ShutdownSignal` names the signal that asked for the shutdown: `Interrupt` (Ctrl-C:
+  SIGINT on Unix), `Terminate` (SIGTERM) and `Hangup` (SIGHUP) on Unix, `Break`
+  (Ctrl-Break) and `ConsoleClose` on Windows — the platform-specific variants are
+  `#[cfg]`-gated, so neither platform sees, or matches on, the other's. Its `Display`
+  is the name the shutdown lines show (`SIGINT`, `SIGTERM`, `SIGHUP`; `Ctrl-C`,
+  `Ctrl-Break`, `console window closed`), and `forced_exit_status` the status a forced
+  exit leaves — what a shell shows for a program the signal ended, 128 + its number on
+  Unix, `STATUS_CONTROL_C_EXIT` (`0xC000013A`) on Windows; an ordinary exit status
+  (`process::exit`), not a death by the signal — or `None` for a **hang-up**
+  (`Hangup`, `ConsoleClose`), which never forces an exit: it only reports that the
+  terminal went away, and one hang-up can arrive as two (closing the terminal of a
+  foreground proxy sends SIGHUP from the shell, which passes it on to its jobs, and
+  ~0.3 ms later from the kernel, as the shell exits — counted as a second request, that
+  forced an exit and lost most summaries).
+  `listen()` spawns the `shutdown-signals` thread, which runs a current-thread runtime
+  of its own (`enable_io`: the I/O driver delivers signals) for the rest of the process,
+  and returns only once that thread listens — so from the `Listener bound` line on,
+  every shutdown signal is handled. The future it returns resolves with the first
+  signal (a `oneshot` across the two runtimes). The thread then keeps listening, and a
+  second request to stop calls `force_exit`: a signal with a `forced_exit_status`,
+  arriving `SAME_REQUEST` (500 ms) or longer after the first — anything sooner is part
+  of the same request (a wrapper such as `npm run` passing on a Ctrl-C the terminal
+  already sent the whole process group; a service manager sending SIGTERM and SIGHUP
+  together). `force_exit` logs a `warn` line on a thread of its own, waits for it at
+  most `FORCED_EXIT_LOG_WAIT` (100 ms — logging blocks on stuck output, one reason a
+  shutdown hangs), then calls `process::exit`. `Signals::recv`'s `select!` is
+  `biased`, so signals that arrive together are reported deliberate-first (SIGINT,
+  SIGTERM, SIGHUP; Ctrl-C, Ctrl-Break, close) instead of at random. Why a thread
+  and runtime of its own: once tokio has listened for a signal it captures that signal
+  for the rest of the process, and the main thread cannot listen while `main` drops the
+  proxy's runtime — the drop waits for every connection task and for blocking-pool work
+  such as an in-flight `getaddrinfo` — or while it is stuck writing to a full output
+  pipe. On Unix, SIGTERM and SIGHUP are listened for only when the proxy was not started
+  with them ignored (`unless_ignored`): signal-hook-registry, under tokio, replaces an
+  inherited `SIG_IGN` and never passes the signal on to it, so listening regardless
+  would make `nohup` stop protecting the proxy. `is_ignored` is a read-only `sigaction`
+  query — the crate's only `unsafe`, and the reason for the unix-only `libc`
+  dependency. SIGINT is listened for even when ignored, as it always was: a background
+  job of a shell script starts with SIGINT ignored, and such a script may stop the proxy
+  with `kill -INT`. On Windows, tokio parks its handler thread on `CTRL_CLOSE_EVENT`, so
+  Windows ends the process only after its ~5 s grace period, which is enough for the
+  clean shutdown; the logoff and system-shutdown events reach only services, so they
+  are not listened for.
 - [`src/args.rs`](src/args.rs) — the `clap`-derived `Arguments` struct (all
   fields `pub`) plus three CLI value enums (`LoggingLevel`,
   `PayloadFormattingKind`, `TimestampPrecision`). Each enum derives clap's
@@ -135,11 +183,17 @@ All source lives in `src/`:
   for a submodule of `conn`: `log` (it shadows the `log` crate inside `conn`, so
   every `log::info!` in `mod.rs` fails to resolve) and `conn` itself
   (`clippy::module_inception`, a hard error under `-D warnings`).
-  - `initialize_tcp_listener(arguments)` (`pub`, returns `io::Result<()>`) — binds
-    the `TcpListener` (returning `Err` on a bind failure instead of panicking),
-    logs that it is ready, then serves until interrupted: a `tokio::select!` runs
-    the accept loop alongside `tokio::signal::ctrl_c()`, so Ctrl-C stops the
-    listener and returns `Ok(())` for a clean exit.
+  - `initialize_tcp_listener(arguments, shutdown_signal)` (`pub`, returns
+    `io::Result<()>`) — binds the `TcpListener` (returning `Err` on a bind failure
+    instead of panicking), logs that it is ready, then serves until `shutdown_signal`
+    (any `Future<Output = ShutdownSignal>`; in `main`, the one `shutdown::listen`
+    returns) resolves, via `serve_until_shutdown`, and returns `Ok(())` for a clean
+    exit.
+  - `serve_until_shutdown(listener, arguments, shutdown_signal)` (`pub(crate)`) — a
+    `tokio::select!` runs the accept loop until the shutdown signal, then logs
+    `Received shutdown signal (<name>), stopping listener.`; dropping the accept-loop
+    future closes the listener. Extracted from `initialize_tcp_listener` so tests can
+    drive it with a pre-bound listener and a `oneshot` standing in for the signal.
   - `run_accept_loop(listener, arguments)` (`pub(crate)`) — the accept loop:
     for each accepted connection it mints the next per-run connection id (a plain
     local `u64` counter starting at 1 — the accept loop is a single task and the
@@ -149,9 +203,9 @@ All source lives in `src/`:
     and logs the tagged accept line), and spawns a task that lends the record to
     `incoming_connection_handle`, then drops it — logging the close summary — and
     then the permit. The record is created *before* `tokio::spawn`, never inside the
-    handler: the runtime can drop a task before its first poll (Ctrl-C right after an
-    accept), and an async fn's body does not run until polled, so a record the
-    handler created would leave such a connection without a summary — keep any
+    handler: the runtime can drop a task before its first poll (a shutdown signal
+    right after an accept), and an async fn's body does not run until polled, so a
+    record the handler created would leave such a connection without a summary — keep any
     `.await` out of that stretch. It is *lent*, not moved: the handler's future, which
     owns both `LoggedStream`s, borrows it, so it is always dropped first — including
     when the runtime drops the task mid-`.await` — which is what makes the summary
@@ -215,7 +269,8 @@ All source lives in `src/`:
   `ConnStats::accepted` mints its `ConnLog` and logs the accept line, and its `Drop`
   logs the close summary, so — unless `--no-close-summary` turned the summary off —
   every accept line is matched by exactly one summary by construction (a killed
-  process, e.g. SIGTERM, runs no destructors and prints none). Never create one for
+  process — SIGKILL, or a forced exit on a second request to stop — runs no
+  destructors and prints none). Never create one for
   anything but an accepted connection. In between it collects what the summary
   reports: per direction a byte counter (`AtomicU64`, `Relaxed` on the same
   single-task premise as `ActivityClock` — the two files point at each other, keep
@@ -254,7 +309,7 @@ All source lives in `src/`:
   is just its root (a doc header plus the `mod` declarations); the tests themselves
   live in submodules grouped by the behavior they cover — `relay`, `teardown`, `errors`,
   `real_protocols`, `idle_timeout`, `accept_loop`, `hostname`, `cli_args`,
-  `conn_ids`, `close_summary` and `formatting` —
+  `conn_ids`, `close_summary`, `formatting` and `shutdown` —
   alongside two scaffolding-only modules, `helpers` (the shared constants, echo
   servers, proxy spawners, the `dead_remote` stand-in for a destination that is down,
   and client assertions) and `log_capture` (the capturing `log` sink used to assert
@@ -310,9 +365,9 @@ All source lives in `src/`:
    idle-close line names the client it closed (`Closing idle connection from
    <client> ...`), so it is self-correlating even without the `[#N]` tag.
 5. When the connection ends — on *every* path: both relays finished, the idle
-   timeout, a failed connect, or the runtime dropping the task at Ctrl-C (even one
-   never polled) — its `ConnStats` record is dropped after everything else and logs
-   the **close summary** at `info` (unless `--no-close-summary`):
+   timeout, a failed connect, or the runtime dropping the task at a shutdown signal
+   (even one never polled) — its `ConnStats` record is dropped after everything else
+   and logs the **close summary** at `info` (unless `--no-close-summary`):
    `[#N] Closed connection from <client> (<reason>): client -> server <N> B, server ->
    client <M> B in <S>.<mmm>s`. It is always the connection's last line, after the
    closing lines of the directions that finished. The counts are the bytes read from each side
@@ -409,12 +464,23 @@ Runtime failures are handled gracefully rather than by panicking:
 - **Per-connection relay errors** — end that direction and tear the connection
   down (see the relay description above); they never abort the process. The close
   summary names the side whose socket failed (`client-side error: ...`).
-- **Ctrl-C (SIGINT)** — stops the accept loop; in-flight connections are closed as
-  the runtime shuts down — each logging an `(interrupted)` close summary after the
-  `Received shutdown signal` line — and the process exits `0`. No ports or
-  connections are left behind after exit. SIGTERM, SIGKILL and SIGHUP are not
-  handled: they end the process without running destructors, so they print no
-  summaries.
+- **Shutdown signals** (Ctrl-C/SIGINT, SIGTERM and SIGHUP; on Windows Ctrl-C,
+  Ctrl-Break and closing the console window) — the first stops the accept loop;
+  in-flight connections are closed as the runtime shuts down — each logging an
+  `(interrupted)` close summary after the `Received shutdown signal (<name>), stopping
+  listener.` line — and the process exits `0`. No ports or connections are left behind
+  after exit. SIGTERM and SIGHUP stay ignored when the proxy was started with them
+  ignored (`nohup`); SIGINT is always handled. A **second request to stop** — SIGINT or
+  SIGTERM (Ctrl-C or Ctrl-Break on Windows) at least 500 ms after the first signal;
+  never a hang-up — exits at once (`shutdown::force_exit`), after a best-effort
+  `Received a second shutdown signal (<name>), exiting immediately.` warning, with
+  128 + the signal's number (`0xC000013A` on Windows); connections still open then get
+  no summary. SIGKILL cannot be handled and prints nothing; SIGQUIT keeps its default
+  action.
+- **Failing to listen for the shutdown signals** — logged; `main` exits `1` before
+  anything is bound (practically unreachable: the signal thread, or its runtime, would
+  have to fail to start). Before the signal thread existed, a failed Ctrl-C
+  registration stopped the listener and exited `0`.
 
 (The `ConsoleLogger::new_unchecked(PAYLOAD_LEVEL.as_str())` calls take the name of
 a `log::Level` constant, which always parses back, so they cannot panic at runtime.)
@@ -423,7 +489,9 @@ a `log::Level` constant, which always parses back, so they cannot panic at runti
 
 - `tokio` (with `default-features = false` and only `io-util`, `macros`, `net`,
   `rt-multi-thread`, `signal`, `sync`, `time`) — async runtime, TCP, `timeout`, I/O
-  traits, `Semaphore` (the connection cap), `ctrl_c` for graceful shutdown, and DNS
+  traits, `Semaphore` (the connection cap), the shutdown-signal listeners
+  (`signal::unix` / `signal::windows`, in `shutdown.rs`, plus `sync::oneshot` to hand
+  the first signal across runtimes), and DNS
   resolution of a `hostname:port` remote (via `net`'s `ToSocketAddrs`, whose blocking
   `getaddrinfo` is offloaded to the `rt-multi-thread` pool — no extra feature needed).
 - `clap` (`std`, `derive`) — CLI parsing.
@@ -438,6 +506,10 @@ a `log::Level` constant, which always parses back, so they cannot panic at runti
   renamed `RecordKind`, `RecordKindFilter` and `RecordFilter` to `EventKind`,
   `EventKindFilter` and `EventFilter` — a filter judges *events*, and only an
   accepted event becomes a *record* for the logger — and made formatting lazy.)
+- `libc` (Unix only, under `[target.'cfg(unix)'.dependencies]`) — the read-only
+  `sigaction` query behind `shutdown::is_ignored`, and the signal numbers of the forced
+  exit status. It was already in the dependency graph through tokio, so it adds no
+  crate to the build.
 
 Dev-dependencies (test-only; not compiled into the published binary and irrelevant
 to its users):
@@ -538,10 +610,17 @@ real connection per way a connection can end, the counts across many chunks, the
 runtime-drop (`interrupted`) path on every OS, and the `--no-close-summary` opt-out;
 the closing lines log at `debug`, below the capture, so on a real connection they
 are pinned by the black-box script —
-and [`formatting`](src/tests/formatting.rs) — the only module with no I/O at all: it
+[`formatting`](src/tests/formatting.rs) — the only module with no I/O at all: it
 pins what each `--formatting` mode renders, where `--separator` is placed, and that
 the client stream keeps its payload at exactly the levels that print it, `debug` and
-`trace` (`client_stream_kinds`)),
+`trace` (`client_stream_kinds`) —
+and [`shutdown`](src/tests/shutdown.rs) — the shutdown signals' names and
+forced-exit statuses as plain data (per platform, spelled out as literals; `None` for
+the hang-ups, which never force an exit), and `serve_until_shutdown` stopping on a
+`oneshot` standing in for the signal; no real signal is sent in-crate (listening would
+capture it for the whole test process), so the signals themselves, the
+ignored-at-startup rule, the same-request window and the forced exit are pinned by the
+black-box script),
 plus two scaffolding-only modules:
 [`helpers`](src/tests/helpers.rs) and [`log_capture`](src/tests/log_capture.rs).
 Conventions that keep the tree tidy:
@@ -638,7 +717,9 @@ covers several cases:
   listener-readiness probe is itself an accepted connection, so the data
   connection is never simply `#1`. The wait for the connections' ends is a bounded
   poll over a stdout-drain thread, not a fixed sleep (the summaries are logged only
-  after the handlers observe both EOFs, and SIGTERM discards unwritten lines). Each
+  after the handlers observe both EOFs, and the final `terminate()` would interrupt a
+  connection still open — on Windows it kills the proxy outright, discarding unwritten
+  lines). Each
   connection also has **exactly one** close summary, with its own counts (the two
   payloads differ in length), and `--no-connection-ids` leaves the summary untagged.
   (The server stream's own `[#N]` prefix, now visible only on its `!` error
@@ -694,10 +775,45 @@ covers several cases:
     `[#1] ! Error during async read` needle is what pins that stream's prefix.
 
   See [Manual testing](#manual-testing).
-- **Ctrl-C** — SIGINT shuts the proxy down with exit code `0` (POSIX only). A client
-  held open mid-conversation gets an `(interrupted)` close summary with its counts,
-  after the `Received shutdown signal` line, and the ids of the `Incoming connection`
-  and `Closed connection` lines match one to one (the readiness probe included).
+- **shutdown signals** — SIGINT, SIGTERM and SIGHUP on POSIX, and Ctrl-Break on
+  Windows, each shut the proxy down with exit code `0` (`check_clean_shutdown`). A
+  client held open mid-conversation gets an `(interrupted)` close summary with its
+  counts, after the one shutdown line, which names the signal, with no forced exit, and
+  the ids of the `Incoming connection` and `Closed connection` lines match one to one
+  (the readiness probe included). Two pairs sent back to back must also be one clean
+  shutdown: SIGTERM+SIGHUP (systemd's `SendSIGHUP=yes`; a hang-up never forces) and
+  SIGINT+SIGTERM (within the 500 ms same-request window); their line may name either
+  signal. Here the clean exit races the pair's second signal and can come first,
+  hiding a forced exit (locally, a build without the window still passed 2 runs in
+  100), so the window itself is pinned by the **second signal** case below. Each
+  POSIX case starts the proxy with the signals it sends at `SIG_DFL`
+  (`signal_dispositions`), so a runner started under `nohup` cannot hand its ignored
+  SIGHUP down to the proxy. Ctrl-Break is the one console event a test can send to a
+  single process: the proxy is started with `CREATE_NEW_PROCESS_GROUP` (such a
+  process never gets Ctrl-C at all), and `send_ctrl_break` skips the case if the event
+  cannot be sent while the proxy runs (no console). Closing the console window, and
+  closing the terminal of a foreground proxy (two SIGHUPs, needs a pty and an
+  interactive shell), are tested by hand.
+- **ignored signals** (POSIX) — a proxy started with SIGTERM and SIGHUP ignored (as
+  `nohup` does for SIGHUP; the script ignores them only while it spawns the proxy,
+  since a child inherits ignored signals across exec) keeps serving a new client after
+  both, and SIGINT is then the only shutdown signal it reports. A proxy that listened
+  regardless fails here with a reset or a forced exit.
+- **second signal** — the proxy's output pipe is left unread until it is full, so the
+  clean shutdown after the first request cannot finish (any log write blocks): the
+  proxy can end only by a forced exit, which no clean exit can then hide. On POSIX the
+  first request is SIGINT and SIGTERM sent back to back, and the SIGTERM, within
+  500 ms of the SIGINT, must not end it (the same-request window, pinned
+  deterministically here). A SIGHUP a second later must not either (a hang-up never
+  forces an exit); a second SIGINT a second after that must end it at once, with
+  status `130`. On Windows a second Ctrl-Break a second after the first must end it
+  with `0xC000013A` (process group and skip as in the Ctrl-Break case). The window is
+  checked on POSIX only: two events of one kind sent back to back may reach the proxy
+  as one (as two SIGINTs may), and Ctrl-Break is the only event a test can send on
+  Windows. The relay's stall is detected by the client making no progress for a second
+  in either direction: it can stall before anything is echoed, since both directions
+  are one task, which the first blocked log write stops. The proxy's output is read
+  once, after it has exited.
 
 It uses only the Python standard library (no `pip` packages), so it runs the same
 on Linux/macOS/Windows. Run it manually with:
@@ -778,8 +894,9 @@ Invariants to keep when editing it:
   ubuntu/macos/windows × stable/beta/nightly.
 - **integration** — builds the binary and runs the black-box
   [`scripts/integration_test.py`](scripts/integration_test.py), including the
-  manual-testing peers' `ci` recipes, on ubuntu/macos/windows (the Ctrl-C case is
-  skipped on Windows).
+  manual-testing peers' `ci` recipes, on ubuntu/macos/windows (on Windows the shutdown
+  and second-signal cases send Ctrl-Break instead, and the POSIX-only ignored-signals
+  case is skipped).
 - **coverage** — `cargo llvm-cov` (source-based LLVM coverage, stable toolchain +
   the `llvm-tools` component) on ubuntu, printing a per-file summary to the job
   summary. It always passes `--ignore-filename-regex 'src/tests'`: the tests are
@@ -804,6 +921,14 @@ Dependabot (`.github/dependabot.yml`).
   one import per line (`imports_granularity = "Item"`) and field-init shorthand
   (`use_field_init_shorthand = true`). Run `cargo fmt` before committing.
 - Non-Rust files are formatted with Prettier (`.prettierrc`).
+- The crate's only `unsafe` is the read-only `sigaction` query in
+  `shutdown::is_ignored` (Unix). Prefer a safe API; any new `unsafe` block stays as
+  small and carries a `// SAFETY:` comment saying why it is sound.
+- Code that differs per platform is `#[cfg(unix)]` / `#[cfg(windows)]`, and CI's
+  clippy job lints Linux only. To lint the Windows side locally:
+  `cargo clippy --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings`
+  (needs `rustup target add x86_64-pc-windows-msvc`; nothing is linked, so no Windows
+  toolchain is involved).
 - Keep the binary-only shape: prefer `pub(crate)` for internals that tests need,
   rather than introducing a public `lib` target. Inside a directory module, prefer
   `pub(super)` for internals only the parent needs (see `src/conn/`), so the

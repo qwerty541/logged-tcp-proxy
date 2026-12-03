@@ -612,9 +612,10 @@ async fn multi_chunk_transfers_are_counted_exactly() {
     assert_ends_in_duration(&line);
 }
 
-/// A connection still open when the runtime shuts down — what Ctrl-C does in `main`
-/// — is summarized as interrupted, with its counts. This pins the mechanism on
-/// every OS; the black-box Ctrl-C case runs on POSIX only.
+/// A connection still open when the runtime shuts down — what a shutdown signal (Ctrl-C,
+/// SIGTERM, ...) leads to in `main` — is summarized as interrupted, with its counts.
+/// This pins the mechanism on every OS; the black-box shutdown cases send real signals
+/// on POSIX, and only Ctrl-Break on Windows.
 #[test]
 fn connection_open_at_runtime_shutdown_is_summarized_as_interrupted() {
     install_capturing_logger();
