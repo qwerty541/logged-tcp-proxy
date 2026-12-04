@@ -254,6 +254,46 @@ fn parse_remote_addr(s: &str) -> Result<TargetAddr, String> {
     s.parse()
 }
 
+/// Whether connecting to `remote` would reach the proxy's own listener, bound to
+/// `bind`. Every connection would then be relayed back into the proxy, which would
+/// dial itself again and again until `--max-connections` were in use, and then stop
+/// accepting connections. `main` refuses to start with such arguments.
+///
+/// Caught: a literal remote that is the listener's own address, the same IP on the
+/// same port (and, for IPv6, on the same interface: the same scope id). An
+/// IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) counts as the IPv4 address it maps.
+/// That much is certain on every OS: the proxy sets no `SO_REUSEPORT`, so once its
+/// bind succeeds no other server listens on that address. Only what is certain is
+/// caught, so a working setup is never refused; the same port on another host
+/// (`-b 0.0.0.0:502 -r 10.0.0.7:502`, a typical MODBUS gateway) passes.
+///
+/// Not caught, because the arguments alone cannot tell where the remote leads:
+/// - Anything behind a wildcard listener (`0.0.0.0`, `::`). A loopback remote on its
+///   port reaches the proxy on Linux, where no other server can share that port, but
+///   on macOS a server bound to the loopback address itself can share it and takes
+///   those connections, so `-b 0.0.0.0:P -r 127.0.0.1:P` works there.
+/// - A remote of `0.0.0.0` or `::`, which Linux and macOS dial as one of the
+///   machine's own addresses.
+/// - A hostname, resolved only when a connection is opened, and a loop through
+///   another hop.
+pub(crate) fn remote_is_own_listener(bind: net::SocketAddr, remote: &TargetAddr) -> bool {
+    let TargetAddr::Socket(remote) = remote else {
+        return false;
+    };
+    // `-b IP:0` asks the OS for any free port, which is never port 0 itself.
+    if bind.port() == 0 || remote.port() != bind.port() {
+        return false;
+    }
+    let bind_ip = bind.ip().to_canonical();
+    let scope_id = |addr: &net::SocketAddr| match addr {
+        net::SocketAddr::V4(_) => 0,
+        net::SocketAddr::V6(addr) => addr.scope_id(),
+    };
+    !bind_ip.is_unspecified()
+        && remote.ip().to_canonical() == bind_ip
+        && scope_id(remote) == scope_id(&bind)
+}
+
 /// Maximum accepted `--timeout`, in seconds (~100 years). Generous enough to cover
 /// any realistic idle timeout, yet small enough that the connection-start instant
 /// plus the timeout can never overflow the monotonic clock on any platform — which
@@ -311,7 +351,7 @@ pub struct Arguments {
 
     /// Idle timeout for the connection, in seconds: the connection is closed once
     /// both directions have been silent for this long. If omitted, the proxy waits
-    /// indefinitely (until a peer closes the connection or Ctrl-C).
+    /// indefinitely (until a peer closes the connection or the proxy is stopped).
     #[arg(short = 't', long, value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_SECONDS))]
     pub timeout: Option<u64>,
 

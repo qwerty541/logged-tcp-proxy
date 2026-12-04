@@ -1,6 +1,7 @@
 //! Shared test scaffolding: the timing/limit constants, the `Arguments` builder,
-//! the echo-server and proxy spawners, and the client-side round-trip helpers used
-//! across the test submodules.
+//! the echo-server and proxy spawners, the stand-in for a destination that is down
+//! ([`dead_remote`]), and the client-side round-trip helpers used across the test
+//! submodules.
 
 use crate::args::Arguments;
 use crate::args::LoggingLevel;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -120,6 +122,57 @@ pub(super) async fn spawn_localhost_echo_server() -> u16 {
     });
 
     port
+}
+
+/// A loopback address that refuses every connection for as long as the returned
+/// [`DeadRemote`] is held: the stand-in for a destination that is down.
+///
+/// Never make one by binding a port and releasing it: the OS can hand that port to
+/// the next bind, and it once went to the proxy's own listener, which then dialed
+/// itself until all its connection slots were taken. Holding the port with a socket
+/// that is only bound does not work either: macOS silently drops a connection
+/// attempt to a port that is bound but not listening, so the proxy's connect would
+/// hang instead of being refused. So the port is the local end of a connection
+/// parked here, to a listener of its own that never accepts it. A connection attempt
+/// finds no listener there and is refused (by Windows only after about 2 s of
+/// retries, as for any closed port), and the OS hands the port to no other bind or
+/// connect while it is held.
+pub(super) async fn dead_remote() -> DeadRemote {
+    let listener = TcpListener::bind(LOOPBACK)
+        .await
+        .expect("failed to bind the parked connection's listener");
+    let listener_addr = listener.local_addr().expect("parked listener local_addr");
+    // Bound explicitly, and without SO_REUSEADDR (which `TcpSocket` leaves unset):
+    // Linux lets other connects share a port that a connect picked itself.
+    let socket = TcpSocket::new_v4().expect("failed to create the parked socket");
+    socket
+        .bind(LOOPBACK.parse().expect("LOOPBACK parses"))
+        .expect("failed to bind the parked socket");
+    // Closed with a reset instead of a FIN, so the port is free again the moment the
+    // test ends, rather than held in TIME_WAIT.
+    socket
+        .set_zero_linger()
+        .expect("failed to set SO_LINGER on the parked socket");
+    let parked = timeout(IO_TIMEOUT, socket.connect(listener_addr))
+        .await
+        .expect("parking the connection timed out")
+        .expect("failed to park the connection");
+    DeadRemote {
+        addr: parked.local_addr().expect("parked local_addr"),
+        _parked: parked,
+        _listener: listener,
+    }
+}
+
+/// What [`dead_remote`] returns: the refusing address, and the parked connection
+/// holding its port. Bind the whole value for the test's lifetime
+/// (`let dead = dead_remote().await;`): `dead_remote().await.addr` alone would drop
+/// it, and release the port, at the end of that statement. Dropping it frees
+/// everything at once: the parked socket closes with a reset, then its listener.
+pub(super) struct DeadRemote {
+    pub(super) addr: SocketAddr,
+    _parked: TcpStream,
+    _listener: TcpListener,
 }
 
 /// Bind a proxy listener on an ephemeral loopback port and start its accept loop

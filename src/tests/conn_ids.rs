@@ -10,10 +10,10 @@
 //! test's own unique ephemeral addresses.
 
 use super::helpers::IO_TIMEOUT;
-use super::helpers::LOOPBACK;
 use super::helpers::TEST_MAX_CONNECTIONS;
 use super::helpers::assert_round_trip;
 use super::helpers::connect;
+use super::helpers::dead_remote;
 use super::helpers::spawn_echo_server;
 use super::helpers::spawn_localhost_echo_server;
 use super::helpers::spawn_proxy;
@@ -21,12 +21,12 @@ use super::helpers::spawn_proxy_configured;
 use super::helpers::spawn_proxy_with_target;
 use super::helpers::spawn_proxy_with_timeout;
 use super::log_capture::captured_lines;
+use super::log_capture::dump;
 use super::log_capture::install_capturing_logger;
 use super::log_capture::wait_for_line;
 use crate::args::TargetAddr;
 use std::net::SocketAddr;
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 /// Like `spawn_proxy`, but with `--no-connection-ids` set. Local to this module —
@@ -63,11 +63,13 @@ async fn connections_get_distinct_sequential_id_tags() {
     let lines = captured_lines();
     assert!(
         lines.contains(&format!("[#1] Incoming connection from {first_addr}")),
-        "the first connection's accept line must be tagged [#1]; captured: {lines:?}"
+        "the first connection's accept line must be tagged [#1]; {}",
+        dump(&lines)
     );
     assert!(
         lines.contains(&format!("[#2] Incoming connection from {second_addr}")),
-        "the second connection's accept line must be tagged [#2]; captured: {lines:?}"
+        "the second connection's accept line must be tagged [#2]; {}",
+        dump(&lines)
     );
 }
 
@@ -112,7 +114,8 @@ async fn lifecycle_lines_share_the_accept_line_tag() {
                 .and_then(|rest| rest.split_whitespace().next())
                 == Some(expected_target.as_str())
         }),
-        "the Connected line must carry the same {tag:?} tag and name {expected_target}; captured: {lines:?}"
+        "the Connected line must carry the same {tag:?} tag and name {expected_target}; {}",
+        dump(&lines)
     );
 }
 
@@ -122,14 +125,8 @@ async fn lifecycle_lines_share_the_accept_line_tag() {
 async fn connect_failure_line_carries_the_connection_tag() {
     install_capturing_logger();
 
-    // Reserve a port, then release it so nothing is listening there.
-    let dead = TcpListener::bind(LOOPBACK)
-        .await
-        .expect("failed to bind to reserve a dead port");
-    let dead_remote_addr = dead.local_addr().expect("dead local_addr");
-    drop(dead);
-
-    let proxy_addr = spawn_proxy(dead_remote_addr).await;
+    let dead = dead_remote().await;
+    let proxy_addr = spawn_proxy(dead.addr).await;
     let mut client = connect(proxy_addr).await;
     let mut buffer = [0u8; 16];
     let _ = timeout(IO_TIMEOUT, client.read(&mut buffer))
@@ -137,11 +134,13 @@ async fn connect_failure_line_carries_the_connection_tag() {
         .expect("client read timed out: the proxy did not close after the failed connect");
 
     let lines = captured_lines();
-    // This proxy's first connection is #1; the dead port keys the line to this test.
-    let expected_start = format!("[#1] Failed to connect to destination {dead_remote_addr}:");
+    // This proxy's first connection is #1; the dead port, held by this test alone,
+    // keys the line to this test.
+    let expected_start = format!("[#1] Failed to connect to destination {}:", dead.addr);
     assert!(
         lines.iter().any(|line| line.starts_with(&expected_start)),
-        "the connect-failure line must be tagged [#1]; captured: {lines:?}"
+        "the connect-failure line must be tagged [#1]; {}",
+        dump(&lines)
     );
 }
 
@@ -174,7 +173,8 @@ async fn idle_close_line_carries_the_connection_tag() {
         format!("[#1] Closing idle connection from {client_addr} after 1s of inactivity");
     assert!(
         lines.contains(&expected),
-        "the idle-close line must be tagged and name the client; captured: {lines:?}"
+        "the idle-close line must be tagged and name the client; {}",
+        dump(&lines)
     );
 }
 
@@ -196,7 +196,8 @@ async fn no_connection_ids_disables_the_tags() {
     let lines = captured_lines();
     assert!(
         lines.contains(&format!("Incoming connection from {client_addr}")),
-        "with ids disabled the accept line must be exactly the untagged form; captured: {lines:?}"
+        "with ids disabled the accept line must be exactly the untagged form; {}",
+        dump(&lines)
     );
 
     drop(client);

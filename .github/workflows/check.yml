@@ -39,6 +39,8 @@ jobs:
     strategy:
       matrix:
         rust: [stable, beta, nightly]
+      # A failing job (a flaky test, say) must not cancel the rest of the matrix.
+      fail-fast: false
 
     steps:
       - name: Checkout
@@ -68,6 +70,8 @@ jobs:
     strategy:
       matrix:
         rust: [stable, beta, nightly]
+      # A failing job (a flaky test, say) must not cancel the rest of the matrix.
+      fail-fast: false
 
     steps:
       - name: Checkout
@@ -121,6 +125,8 @@ jobs:
       matrix:
         os: [ubuntu, macos, windows]
         rust: [stable, beta, nightly]
+      # A failing job (a flaky test, say) must not cancel the rest of the matrix.
+      fail-fast: false
 
     steps:
       - name: Checkout
@@ -157,6 +163,8 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu, macos, windows]
+      # A failing job (a flaky test, say) must not cancel the rest of the matrix.
+      fail-fast: false
 
     steps:
       - name: Checkout

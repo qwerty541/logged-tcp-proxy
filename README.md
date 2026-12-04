@@ -32,6 +32,7 @@
 - [Quickstart](#quickstart)
 - [Options](#options)
 - [Example](#example)
+- [Stopping the proxy](#stopping-the-proxy)
 - [License](#license)
 - [Contribution](#contribution)
 </details>
@@ -66,15 +67,17 @@ uppercase), decimal, octal, or binary, with a configurable byte separator.
 - Ends every connection with a one-line summary: the bytes relayed in each direction,
   how long it was open, and how it ended — which side finished sending first, an
   error on either side's socket (naming the side), the idle timeout, a failed
-  destination connect, or Ctrl-C. It is logged at `info`, so it stays visible with
-  `--level info` (disable with `--no-close-summary`).
+  destination connect, or the proxy being stopped. It is logged at `info`, so it
+  stays visible with `--level info` (disable with `--no-close-summary`).
 - Optional whole-connection idle timeout (`--timeout`); waits indefinitely by default.
 - Bounded concurrency with backpressure (`--max-connections`, default 512) — serves
   many clients at once and stops accepting new ones only when at capacity.
 - Configurable async runtime worker threads (`--threads`, default 4).
 - Configurable timestamp precision (`--precision`) and logging level (`--level`).
-- Graceful shutdown on Ctrl-C (exits with status 0), summarizing every connection
-  still open.
+- Graceful shutdown on Ctrl-C, SIGTERM (`kill`, `docker stop`, `systemctl stop`) and
+  SIGHUP, or on Windows Ctrl-Break and closing the console window: exits with status
+  0, summarizing every connection still open. A second Ctrl-C exits at once (see
+  [Stopping the proxy](#stopping-the-proxy)).
 
 ## Installation
 
@@ -143,8 +146,9 @@ each direction, how long the connection was open, and why it closed — here eit
 `client finished sending first` or `server finished sending first`, since `curl` and
 the server close at about the same moment. Press Ctrl-C to stop the proxy; it shuts
 down cleanly and exits with status `0`, logging an `(interrupted)` summary for any
-connection still open. See the [Example](#example) below for an annotated run and how
-to read the output.
+connection still open (see [Stopping the proxy](#stopping-the-proxy) for the other
+ways). See the [Example](#example) below for an annotated run and how to read the
+output.
 
 > [!TIP]
 > Working from a clone of the repository? `scripts/peer.py` provides a scriptable client
@@ -157,7 +161,13 @@ to read the output.
 > resolve — the proxy logs a `Failed to connect to destination ...` line (tagged with
 > that connection's `[#N]` id), closes that client, and keeps serving other
 > connections — no payload is printed, and the client's close summary reads
-> `(connect to destination failed)`.
+> `(connect to destination failed)`. It must not point at the proxy itself: the
+> proxy refuses to start when `--remote-addr` is its own listening address (the same
+> `IP:port` as `--bind-listener-addr`), since every connection would loop straight
+> back into it. A hostname is not checked, nor is a proxy listening on `0.0.0.0` or
+> `::`, where it depends on the system: on Linux, `-b 0.0.0.0:502 -r 127.0.0.1:502`
+> loops back into the proxy as well, while on macOS a server listening on
+> `127.0.0.1:502` itself receives those connections.
 
 ## Options
 
@@ -228,7 +238,7 @@ How to read this output:
   one `-` line for each direction as it closes, saying which way and why in the
   same words as the close summary:
   `- client -> server closed (client finished sending)`. A direction cut short by
-  the idle timeout or Ctrl-C has no such line.
+  the idle timeout or by stopping the proxy has no such line.
 - `<` marks bytes **read from the client**; `>` marks bytes **written back to the
   client** (these originate from the remote server).
 - Both directions of the conversation are logged once, on the client's connection,
@@ -238,7 +248,8 @@ How to read this output:
   - `client -> server` counts the bytes read from the client — the total of the `<`
     lines — and `server -> client` the bytes read from the server — the total of the
     `>` lines, plus at most one 2 KiB chunk that was read but never delivered, when
-    writing to the client failed or was cut short by the idle timeout or Ctrl-C.
+    writing to the client failed or was cut short by the idle timeout or by stopping
+    the proxy.
     A count of 1 KiB or more is followed by a readable size, e.g.
     `134217728 B (128.0 MiB)`, in binary units (1 KiB = 1024 B).
   - `in` is the time since the proxy accepted the connection.
@@ -252,7 +263,8 @@ How to read this output:
     - `idle timeout`: `--timeout` closed the connection.
     - `connect to destination failed`: connecting to `--remote-addr` (or resolving its
       name) failed, so nothing was relayed.
-    - `interrupted`: the proxy was stopped with Ctrl-C while the connection was open.
+    - `interrupted`: the proxy was stopped (Ctrl-C, SIGTERM, ..., see
+      [Stopping the proxy](#stopping-the-proxy)) while the connection was open.
 
     An `after ...` suffix keeps how one direction had already ended, e.g.
     `idle timeout after client finished sending`, or
@@ -260,9 +272,46 @@ How to read this output:
     server reset the connection instead of answering a client that had finished
     sending.
   - With the summary on, every `Incoming connection` line is matched by one
-    `Closed connection` line. The only exception is a proxy that is killed (e.g. with
-    SIGTERM): it prints no summaries for the connections still open.
+    `Closed connection` line. The only exceptions are a proxy that is killed (e.g. with
+    SIGKILL, or `taskkill /F` on Windows) and one that was asked to stop a second time
+    and so exited at once: neither prints summaries for the connections still open.
 - The leading `[...Z ...]` is the timestamp, at `--precision` granularity.
+
+## Stopping the proxy
+
+The proxy runs until it is stopped. Each of these signals shuts it down cleanly:
+
+- Ctrl-C (SIGINT);
+- SIGTERM, which `kill`, `docker stop`, `systemctl stop` and Kubernetes send;
+- SIGHUP, which it gets when the terminal it runs in is closed;
+- on Windows: Ctrl-C, Ctrl-Break and closing the console window (Windows then gives
+  the proxy about 5 seconds to finish).
+
+It stops accepting connections, logs the signal
+(`Received shutdown signal (SIGTERM), stopping listener.`), ends every connection still
+open with an `(interrupted)` close summary, and exits with status `0`.
+
+SIGTERM and SIGHUP stay ignored when the proxy was started with them ignored. That is
+how `nohup` works: `nohup logged_tcp_proxy ...` keeps running after its terminal is
+closed. Ctrl-C (SIGINT) always stops the proxy.
+
+Shutting down takes a moment at most, unless something holds it up, such as a DNS
+lookup for a `hostname:port` remote that is still waiting for an answer, or output that
+nobody is reading. Pressing Ctrl-C again (or sending SIGTERM, or Ctrl-Break, again) then
+makes the proxy exit at once, with no close summary for the connections still open. Its
+exit status is then the one a shell shows for a program that the signal ended: 128 +
+the signal's number on Unix (130 for Ctrl-C, 143 for SIGTERM), and `0xC000013A` on
+Windows. Two things do not count as asking again:
+
+- a hang-up (SIGHUP, or the console window closing): it only says that the terminal
+  went away, and closing a terminal can send it twice;
+- signals that arrive within half a second of the first one, which are taken as part
+  of the same request to stop. A service manager may send SIGTERM and SIGHUP together,
+  and a wrapper such as `npm run` may pass on a Ctrl-C that the proxy already got from
+  the terminal.
+
+A killed proxy (SIGKILL, that is `kill -9`, or `taskkill /F` on Windows) ends at once,
+without any of this.
 
 ## License
 
