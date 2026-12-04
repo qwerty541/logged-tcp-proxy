@@ -20,7 +20,7 @@ include = ["src/**/*", "Cargo.*", "CHANGELOG.md", "LICENSE-*", "README.md"]
 
 [dependencies]
 bytes = "1.12.2"
-clap = { version = "4.6.9", features = ["std", "derive", "cargo"] }
+clap = { version = "4.6.10", features = ["std", "derive", "cargo"] }
 env_logger = "0.11.11"
 logged-stream = "0.9.0"
 log = "0.4.35"
@@ -33,6 +33,9 @@ tokio = { version = "1.54.1", features = [
     "sync",
     "time"
 ], default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.184"
 
 [dev-dependencies]
 tiny_http = "0.12.0"

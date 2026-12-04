@@ -25,11 +25,13 @@ use self::stats::Teardown;
 use crate::args::Arguments;
 use crate::args::TargetAddr;
 use crate::args::get_formatter_by_kind;
+use crate::shutdown::ShutdownSignal;
 use bytes::BytesMut;
 use logged_stream::ConsoleLogger;
 use logged_stream::EventKind;
 use logged_stream::EventKindFilter;
 use logged_stream::LoggedStream;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncRead;
@@ -41,7 +43,13 @@ use tokio::net as tokio_net;
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
 
-pub async fn initialize_tcp_listener(arguments: Arguments) -> io::Result<()> {
+/// Bind the listener and serve until `shutdown_signal` resolves (see
+/// [`serve_until_shutdown`]). A listener that cannot be bound is logged and returned as
+/// the error.
+pub async fn initialize_tcp_listener(
+    arguments: Arguments,
+    shutdown_signal: impl Future<Output = ShutdownSignal>,
+) -> io::Result<()> {
     let listener = match tokio_net::TcpListener::bind(arguments.bind_listener_addr).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -55,21 +63,29 @@ pub async fn initialize_tcp_listener(arguments: Arguments) -> io::Result<()> {
 
     let bound_addr = listener.local_addr()?;
     log::info!("Listener bound to {bound_addr}, waiting for incoming connections...");
+    serve_until_shutdown(listener, arguments, shutdown_signal).await;
+    Ok(())
+}
 
-    // Serve until interrupted. `run_accept_loop` never returns on its own, so the
-    // `select!` runs the accept loop until Ctrl-C (SIGINT) fires, then stops
-    // accepting. Dropping the accept-loop future closes the listener and releases
-    // the port; in-flight connections are torn down when the runtime shuts down,
-    // each logging its `(interrupted)` close summary as its task is dropped.
+/// Accept connections on `listener` until `shutdown_signal` resolves, with the signal
+/// that asked for the shutdown (in `main`, the first shutdown signal the process gets),
+/// then stop accepting. Split out from [`initialize_tcp_listener`] so tests can drive it
+/// with a listener bound to an ephemeral port and a shutdown of their own.
+pub(crate) async fn serve_until_shutdown(
+    listener: tokio_net::TcpListener,
+    arguments: Arguments,
+    shutdown_signal: impl Future<Output = ShutdownSignal>,
+) {
+    // `run_accept_loop` never returns on its own, so the `select!` runs it until the
+    // shutdown signal. Dropping the accept-loop future closes the listener and releases
+    // the port; connections still open are torn down when the runtime shuts down, each
+    // logging its `(interrupted)` close summary as its task is dropped.
     tokio::select! {
         _ = run_accept_loop(listener, arguments) => {}
-        result = tokio::signal::ctrl_c() => match result {
-            Ok(()) => log::info!("Received shutdown signal, stopping listener."),
-            Err(error) => log::error!("Failed to listen for shutdown signal: {error}"),
-        },
+        signal = shutdown_signal => {
+            log::info!("Received shutdown signal ({signal}), stopping listener.");
+        }
     }
-
-    Ok(())
 }
 
 /// Minimum delay before retrying after a failed `accept()`. Applied to every
@@ -113,15 +129,15 @@ pub(crate) async fn run_accept_loop(listener: tokio_net::TcpListener, arguments:
                 // The connection's record: it logs the accept line now and the close
                 // summary when it is dropped. It is created here and moved into the
                 // task, rather than created by the handler, because the runtime can
-                // drop a spawned task before its first poll (Ctrl-C right after this
-                // accept), and an async fn's body never runs until it is polled. Keep
-                // any `.await` out of the code between here and the spawn.
+                // drop a spawned task before its first poll (a shutdown signal right
+                // after this accept), and an async fn's body never runs until it is
+                // polled. Keep any `.await` out of the code between here and the spawn.
                 let conn_stats = ConnStats::accepted(&arguments, conn_id, addr);
                 tokio::spawn(async move {
                     // Lent rather than moved: the handler's future, which owns both
                     // `LoggedStream`s, borrows the record, so it is always dropped
                     // first — when the handler returns, and when the runtime drops
-                    // this task mid-`.await` at Ctrl-C. That is what makes the
+                    // this task mid-`.await` at shutdown. That is what makes the
                     // summary the connection's last line.
                     incoming_connection_handle(cloned_arguments, stream, &conn_stats).await;
                     drop(conn_stats); // logs the close summary
