@@ -395,6 +395,7 @@ dependencies = [
  "bytes",
  "clap",
  "env_logger",
+ "libc",
  "log",
  "logged-stream",
  "tiny_http",

@@ -151,8 +151,9 @@ pub(crate) enum CloseReason {
     /// Connecting to the destination (or resolving its name) failed, so nothing was
     /// relayed.
     ConnectFailed,
-    /// The proxy was stopped (Ctrl-C) while the connection was open. `after` is how
-    /// one direction had already stopped, if it had.
+    /// The proxy was stopped (a shutdown signal, such as Ctrl-C or SIGTERM) while the
+    /// connection was open. `after` is how one direction had already stopped, if it
+    /// had.
     Interrupted { after: Option<Ending> },
 }
 
@@ -291,8 +292,9 @@ struct DirectionCounters {
 /// in the accept loop. The accept line and the summary come from the same value, so
 /// — unless `--no-close-summary` turned the summary off — every `Incoming
 /// connection` line is matched by exactly one `Closed connection` line, on every way
-/// a connection can end: including Ctrl-C, but not a killed process (e.g. SIGTERM),
-/// which runs no destructors at all.
+/// a connection can end: including a shutdown signal (Ctrl-C, SIGTERM, ...), but not a
+/// killed process (SIGKILL, say, or `taskkill /F` on Windows) or a forced exit on a
+/// second request to stop, which run no destructors at all.
 ///
 /// It owns the connection's [`ConnLog`], which the handler borrows through
 /// [`conn_log`](Self::conn_log): the summary is one of the connection's lines, so it
@@ -378,7 +380,7 @@ impl ConnStats {
     /// both directions stopped, it is how the first one did — or, when that was a
     /// clean finish and the second direction then failed, the second one's error,
     /// after that finish. Otherwise the task was dropped with a direction still
-    /// running, which only the runtime shutting down at Ctrl-C does (to a task
+    /// running, which only the runtime shutting down on a shutdown signal does (to a task
     /// mid-relay, or to one that never ran at all; a panicking connection task would
     /// read the same). A reason that overrides an earlier ending keeps it as its
     /// `after`, so a side that failed or finished first is never hidden behind it.

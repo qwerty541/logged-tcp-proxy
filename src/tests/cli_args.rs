@@ -1,11 +1,14 @@
-//! Pure command-line parsing: clap's range validation, defaults, value-enum names
-//! and the `--remote-addr` grammar plus its error messages. No sockets involved.
+//! Pure command-line parsing: clap's range validation, defaults, value-enum names,
+//! the `--remote-addr` grammar plus its error messages, and the startup check for a
+//! remote that is the proxy itself. No sockets involved.
 
 use crate::args::Arguments;
 use crate::args::LoggingLevel;
 use crate::args::PayloadFormattingKind;
 use crate::args::TargetAddr;
 use crate::args::TimestampPrecision;
+use crate::args::remote_is_own_listener;
+use std::net::SocketAddr;
 
 /// `--timeout` is range-validated by clap: `0` and values large enough to overflow
 /// the monotonic clock are rejected, a normal value parses, and omitting it yields
@@ -481,6 +484,50 @@ fn remote_addr_errors_name_the_actual_problem() {
         assert!(
             message.contains("bracketed `[address]:port`"),
             "`{value}` should advise the bracketed form, got: {message}"
+        );
+    }
+}
+
+/// `main` refuses a remote that is the proxy's own listener, and only one that
+/// certainly is: a refused working setup would be worse than a missed loop. So the
+/// same port on another host (a MODBUS gateway's usual setup), another address,
+/// another interface, every remote behind a wildcard listener and every hostname
+/// must pass.
+#[test]
+fn remote_pointing_at_the_proxy_itself_is_detected() {
+    let cases = [
+        // (--bind-listener-addr, --remote-addr, points at the proxy itself)
+        ("127.0.0.1:20502", "127.0.0.1:20502", true),
+        ("[::1]:20502", "[::1]:20502", true),
+        ("10.0.0.5:502", "10.0.0.5:502", true),
+        ("[fe80::1%2]:20502", "[fe80::1%2]:20502", true),
+        // An IPv4-mapped IPv6 address is the IPv4 address it maps.
+        ("127.0.0.1:20502", "[::ffff:127.0.0.1]:20502", true),
+        ("[::ffff:127.0.0.1]:20502", "127.0.0.1:20502", true),
+        ("127.0.0.1:20502", "127.0.0.1:20582", false),
+        ("127.0.0.1:20502", "127.0.0.2:20502", false),
+        ("127.0.0.1:20502", "localhost:20502", false),
+        // The same link-local address on another interface is another host.
+        ("[fe80::1%2]:20502", "[fe80::1%3]:20502", false),
+        // Port 0 makes the OS pick the listener's port, never port 0 itself.
+        ("127.0.0.1:0", "127.0.0.1:0", false),
+        // A remote of `0.0.0.0` is not checked: which address it dials depends on the OS.
+        ("127.0.0.1:20502", "0.0.0.0:20502", false),
+        // Behind a wildcard listener nothing is certain: on macOS a server bound to
+        // the loopback address itself shares the port and takes the connections.
+        ("0.0.0.0:502", "10.0.0.7:502", false),
+        ("0.0.0.0:20502", "127.0.0.1:20502", false),
+        ("0.0.0.0:20502", "0.0.0.0:20502", false),
+        ("[::]:20502", "[::1]:20502", false),
+        ("[::]:20502", "127.0.0.1:20502", false),
+    ];
+    for (bind, remote, expected) in cases {
+        let bind: SocketAddr = bind.parse().expect("the bind address parses");
+        let remote: TargetAddr = remote.parse().expect("the remote address parses");
+        assert_eq!(
+            remote_is_own_listener(bind, &remote),
+            expected,
+            "-b {bind} -r {remote}"
         );
     }
 }

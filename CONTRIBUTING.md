@@ -180,7 +180,9 @@ Tips:
   connection, so the first client is the proxy's `[#1]`.
 - Stop the proxy with Ctrl-C: it logs its shutdown line, then an `(interrupted)`
   close summary for each connection still open, and exits with status 0. `kill`
-  (SIGTERM) or closing its terminal (SIGHUP) ends it without any of that.
+  (SIGTERM) and closing its terminal (SIGHUP) do the same, and a second Ctrl-C exits
+  at once, without the summaries (see the README's
+  [Stopping the proxy](README.md#stopping-the-proxy)).
 - To merge the three logs into one timeline:
   1. Use the same `-p` everywhere; `microseconds` avoids ties.
   2. `tee -i` each terminal into a file. The proxy logs to stderr, so use
@@ -226,6 +228,7 @@ This is a **binary-only** crate — there is intentionally no `lib` target.
   - `args.rs` — CLI arguments, value enums, and payload formatter selection
   - `conn/` — TCP proxying core: `mod.rs` holds the accept loop, connection cap, and bidirectional relay; `logging.rs` the per-connection `[#N]` console tag; `stats.rs` the per-connection record behind the accept line and the close summary (byte counters, how the connection ended); `idle.rs` the idle-timeout clock and watchdog
   - `main.rs` — binary entry point, async runtime construction, and logger initialization
+  - `shutdown.rs` — the shutdown signals (Ctrl-C, SIGTERM, SIGHUP; Ctrl-Break and console close on Windows), listened for on a thread of their own: the first one stops the proxy cleanly, and a deliberate second request to stop exits at once
   - `tests/` — in-crate integration tests (compiled only under `#[cfg(test)]`): `mod.rs` declares the submodules, grouped by behavior; `helpers.rs` holds the shared test helpers
 - `scripts/integration_test.py` — black-box test that drives the compiled binary
 - `scripts/peer.py` — manual-testing peers: a scriptable client and server to run around the proxy, plus ready-made scenarios (`recipes`)
