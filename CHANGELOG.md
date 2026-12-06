@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Dependencies
 
 - Updated `logged-stream` from 0.8.0 to 0.9.0
+- Updated `tokio` from 1.53.2 to 1.54.1
+- Updated `log` from 0.4.34 to 0.4.35
+- Updated `clap` from 4.6.7 to 4.6.10
+- Updated `bytes` from 1.12.1 to 1.12.2
+- Updated `env_logger` from 0.11.11 to 0.11.12
 
 ## v0.4.0 (22.10.2026)
 
