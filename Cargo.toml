@@ -35,7 +35,7 @@ tokio = { version = "1.54.1", features = [
 ], default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.184"
+libc = "0.2.191"
 
 [dev-dependencies]
 tiny_http = "0.12.0"
