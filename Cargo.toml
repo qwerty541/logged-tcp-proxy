@@ -1,6 +1,6 @@
 [package]
 name = "logged_tcp_proxy"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 authors = ["Alexandr Garbuzov <qwerty541zxc@gmail.com>"]
 description = "Command line interface for proxying TCP connections, printing the payload to the console in a chosen numeric format."
@@ -35,7 +35,7 @@ tokio = { version = "1.54.1", features = [
 ], default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.184"
+libc = "0.2.191"
 
 [dev-dependencies]
 tiny_http = "0.12.0"
