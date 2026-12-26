@@ -123,7 +123,11 @@ jobs:
 
     strategy:
       matrix:
-        os: [ubuntu, macos, windows]
+        # GitHub actions wait forever for macos runners to start the job which cause
+        # recurring CI failures on each PR, as we have for Dec 25, 2026. So it is disabled for now.
+        # os: [ubuntu, macos, windows]
+        os: [ubuntu, windows]
+        # os: [ubuntu, macos, windows]
         rust: [stable, beta, nightly]
       # A failing job (a flaky test, say) must not cancel the rest of the matrix.
       fail-fast: false
@@ -162,7 +166,11 @@ jobs:
 
     strategy:
       matrix:
-        os: [ubuntu, macos, windows]
+        # GitHub actions wait forever for macos runners to start the job which cause
+        # recurring CI failures on each PR, as we have for Dec 25, 2026. So it is disabled for now.
+        # os: [ubuntu, macos, windows]
+        os: [ubuntu, windows]
+        # os: [ubuntu, macos, windows]
       # A failing job (a flaky test, say) must not cancel the rest of the matrix.
       fail-fast: false
 
